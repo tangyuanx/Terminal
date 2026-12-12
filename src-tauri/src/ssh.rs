@@ -548,7 +548,11 @@ async fn interact(
         loop {
             tokio::select! {
                 _ = cancelled.cancelled() => break Ok("连接已关闭".into()),
-                _ = &mut writer_task => break Err("SSH 写入已中断".into()),
+                _ = &mut writer_task => break if cancelled.is_cancelled() {
+                    Ok("连接已关闭".into())
+                } else {
+                    Err("SSH 写入已中断".into())
+                },
                 _ = sleep_until(request_deadline), if !ready => break Err("启动远程 shell 超时".into()),
                 _ = async { match deadline { Some(at) => sleep_until(at).await, None => std::future::pending().await } } => {
                     deadline = None;
@@ -923,18 +927,20 @@ mod tests {
         assert!(output_until(&mut private, "中🙂").await.contains("中🙂"));
         sessions.close("private");
         assert_eq!(next(&mut server_events).await, ServerEvent::Close);
-        assert!(matches!(
-            next(&mut private).await,
-            Event::Closed { error: false, .. }
-        ));
+        let private_closed = next(&mut private).await;
+        assert!(
+            matches!(private_closed, Event::Closed { error: false, .. }),
+            "expected clean close, got {private_closed:?}"
+        );
         sessions.input("password", b"still alive".to_vec()).unwrap();
         output_until(&mut password, "still alive").await;
         sessions.close("password");
         assert_eq!(next(&mut server_events).await, ServerEvent::Close);
-        assert!(matches!(
-            next(&mut password).await,
-            Event::Closed { error: false, .. }
-        ));
+        let password_closed = next(&mut password).await;
+        assert!(
+            matches!(password_closed, Event::Closed { error: false, .. }),
+            "expected clean close, got {password_closed:?}"
+        );
         server.abort();
         let _ = server.await;
 
