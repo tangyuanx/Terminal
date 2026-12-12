@@ -294,24 +294,29 @@ mod windows_tests {
         let mut bytes = Vec::new();
         let capture = timeout(Duration::from_secs(25), async {
             assert!(matches!(output.recv().await, Some(Event::Connected)));
+            let mut answered = 0;
+            let mut sent = false;
             while let Some(event) = output.recv().await {
                 if let Event::Output { bytes: chunk } = event {
                     bytes.extend(chunk);
-                    if String::from_utf8_lossy(&bytes).contains("terminal-pty-ready") {
-                        break;
+                    let text = String::from_utf8_lossy(&bytes);
+                    // ConPTY requests the cursor position before running the shell.
+                    // xterm answers this request in the application.
+                    let queries = text.matches("\x1b[6n").count();
+                    for _ in answered..queries {
+                        input.send(b"\x1b[1;1R".to_vec()).await.unwrap();
                     }
-                }
-            }
-            size.send(Size {
-                cols: 103,
-                rows: 36,
-            })
-            .unwrap();
-            input.send(input_line.as_bytes().to_vec()).await.unwrap();
-            while let Some(event) = output.recv().await {
-                if let Event::Output { bytes: chunk } = event {
-                    bytes.extend(chunk);
-                    if String::from_utf8_lossy(&bytes).contains(marker) {
+                    answered = queries;
+                    if !sent && text.contains("terminal-pty-ready") {
+                        size.send(Size {
+                            cols: 103,
+                            rows: 36,
+                        })
+                        .unwrap();
+                        input.send(input_line.as_bytes().to_vec()).await.unwrap();
+                        sent = true;
+                    }
+                    if sent && text.contains(marker) {
                         break;
                     }
                 }
