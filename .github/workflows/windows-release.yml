@@ -134,13 +134,17 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP ("terminal-nsis-" + [Guid]::NewGuid().ToString())
           New-Item -ItemType Directory $root | Out-Null
           $old = Join-Path $root 'v0.1.0.exe'
-          $install = Join-Path $root 'installed'
+          $install = Join-Path $env:LOCALAPPDATA 'Terminal'
+          if (Test-Path $install) { throw 'Terminal is already installed in the runner profile.' }
           Invoke-WebRequest 'https://github.com/tangyuanx/Terminal/releases/download/v0.1.0/Terminal_0.1.0_x64-setup.exe' -OutFile $old
           if ((Get-FileHash $old).Hash -ne '8230cdb87eb7bf0265782abb8dc23941996bbe52a7653d6d37c8694d623900cf') {
             throw 'Published v0.1.0 installer hash changed.'
           }
-          Run-Hidden $old "/S /NS /D=$install" 120000
+          Run-Hidden $old '/S /NS' 120000
           $exe = Join-Path $install 'terminal.exe'
+          $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Terminal'
+          $initialVersion = Get-ItemPropertyValue $uninstall -Name DisplayVersion
+          if ($initialVersion -ne '0.1.0') { throw "Unexpected installed baseline: $initialVersion" }
           $oldSmoke = Join-Path $root 'old-smoke'
           Run-Hidden $exe ('--headless-smoke "{0}"' -f $oldSmoke) 45000
           if (!(Test-Path (Join-Path $oldSmoke 'webview-ready'))) { throw 'Installed v0.1.0 failed hidden startup.' }
@@ -151,9 +155,17 @@ jobs:
           Set-Content $settings -Value '{"theme":"light"}'
           $oldDataHash = (Get-FileHash $settings).Hash
           $new = (Get-ChildItem artifacts -Filter '*-setup.exe').FullName
-          Run-Hidden $new "/S /NS /UPDATE /D=$install" 120000
+          $oldHash = (Get-FileHash $exe).Hash
+          Run-Hidden $new '/S /NS /UPDATE' 120000
           $built = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/terminal.exe'
-          if ((Get-FileHash $exe).Hash -ne (Get-FileHash $built).Hash) { throw 'Upgraded executable differs from the candidate build.' }
+          $upgrade = Get-ItemProperty $uninstall
+          $installedHash = (Get-FileHash $exe).Hash
+          $builtHash = (Get-FileHash $built).Hash
+          Write-Host "NSIS registered $($upgrade.DisplayVersion) at $($upgrade.InstallLocation)"
+          Write-Host "SHA256 old=$oldHash installed=$installedHash candidate=$builtHash"
+          if ($upgrade.DisplayVersion -ne '0.2.0' -or $installedHash -ne $builtHash) {
+            throw 'Installed version and binary must match the candidate build.'
+          }
           if ((Get-FileHash $settings).Hash -ne $oldDataHash) { throw 'The installer changed existing user settings.' }
           $newSmoke = Join-Path $root 'new-smoke'
           Run-Hidden $exe ('--headless-smoke "{0}"' -f $newSmoke) 45000
