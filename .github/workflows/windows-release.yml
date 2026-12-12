@@ -1,0 +1,74 @@
+name: Windows x64 verification and packaging
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      signed:
+        description: Build updater-signed assets with the configured signing credentials
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+          cache: npm
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+          rustc -V
+      - name: Install locked JavaScript dependencies
+        run: npm ci
+      - name: Typecheck and build the frontend
+        run: npm run build
+      - name: Run headless Chromium verification
+        run: |
+          npx playwright install chromium --only-shell
+          npm run test:ui
+      - name: Verify Rust, SSH loopback and Windows DPAPI
+        run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml --check
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Configure the selected build mode
+        env:
+          TERMINAL_SIGNED_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.signed && 'true' || 'false' }}
+          TERMINAL_UPDATER_PUBLIC_KEY: ${{ vars.TERMINAL_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.signed && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+        run: node scripts/windows-release.mjs prepare terminal-release-overlay.json
+      - name: Build Windows x64 NSIS package
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.signed && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && inputs.signed && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config terminal-release-overlay.json --ci -- --locked
+      - name: Smoke test with a hidden WebView2 and isolated data
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP ("terminal-webview-" + [Guid]::NewGuid().ToString())
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/terminal.exe'
+          $argument = '--headless-smoke "{0}"' -f $data
+          $process = Start-Process -FilePath $exe -ArgumentList $argument -NoNewWindow -PassThru
+          if (!$process.WaitForExit(45000)) {
+            Stop-Process -Id $process.Id -Force
+            throw 'Hidden WebView2 did not acknowledge startup.'
+          }
+          if ($process.ExitCode -ne 0 -or !(Test-Path (Join-Path $data 'webview-ready'))) {
+            throw 'Hidden WebView2 startup failed.'
+          }
+      - name: Collect the installer, hashes, and update metadata
+        env:
+          TERMINAL_SIGNED_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.signed && 'true' || 'false' }}
+        run: node scripts/windows-release.mjs collect src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Terminal-Windows-x64
+          path: artifacts/
+          if-no-files-found: error

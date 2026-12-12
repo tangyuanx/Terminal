@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.local/
+src-tauri/target/
+src-tauri/gen/
+playwright-report/
+test-results/
+.DS_Store
+._*
+terminal-release-overlay.json

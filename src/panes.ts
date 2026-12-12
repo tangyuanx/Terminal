@@ -1,0 +1,190 @@
+import type { Bridge } from './bridge';
+import type { HostKey, Size, SshEvent, Target } from './types';
+
+type PaneStatus = 'empty' | 'connecting' | 'connected' | 'closed' | 'error';
+interface PaneSnapshot {
+  status: PaneStatus;
+  target?: Target;
+  hostKey?: HostKey;
+  message?: string;
+  highlight: boolean;
+}
+
+const utf8 = new TextEncoder();
+const inputLimit = 8 * 1024;
+
+export function newId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export class Pane {
+  readonly id = newId();
+  private state: PaneSnapshot = { status: 'empty', highlight: true };
+  private readonly subscribers = new Set<() => void>();
+  private writer?: (bytes: Uint8Array | string, reset?: boolean) => void;
+  private output: (Uint8Array | string)[] = [];
+  private attempt?: string;
+  private size: Size = { cols: 80, rows: 24 };
+  private connecting?: Promise<void>;
+  private inputQueue: Promise<void> = Promise.resolve();
+  private inputCount = 0;
+
+  constructor(private bridge: Bridge) {}
+
+  snapshot = () => this.state;
+  subscribe = (listener: () => void) => {
+    this.subscribers.add(listener);
+    return () => { this.subscribers.delete(listener); };
+  };
+
+  private update(next: Partial<PaneSnapshot>) {
+    this.state = { ...this.state, ...next };
+    for (const subscriber of this.subscribers) subscriber();
+  }
+
+  attach(writer: NonNullable<Pane['writer']>) {
+    this.writer = writer;
+    for (const bytes of this.output) writer(bytes);
+    this.output = [];
+    return () => { if (writer === this.writer) this.writer = undefined; };
+  }
+
+  private print(bytes: Uint8Array | string) {
+    if (this.writer) this.writer(bytes);
+    else this.output.push(bytes);
+  }
+
+  start(target: Target) {
+    this.disconnect();
+    const id = newId();
+    this.attempt = id;
+    this.output = [];
+    this.writer?.('', true);
+    this.update({ target, status: 'connecting', hostKey: undefined, message: undefined });
+    const startSize = { ...this.size };
+    const pending = this.bridge.connect(id, target, startSize, this.state.highlight, event => this.receive(id, event));
+    this.connecting = pending;
+    void pending.then(() => {
+      if (this.attempt !== id) return this.bridge.close(id);
+      if (startSize.cols !== this.size.cols || startSize.rows !== this.size.rows) return this.bridge.resize(id, this.size);
+    }).catch(error => {
+      if (id === this.attempt && this.state.status !== 'closed' && this.state.status !== 'error') {
+        this.receive(id, { type: 'closed', message: String(error), error: true });
+      }
+    }).finally(() => { if (this.connecting === pending) this.connecting = undefined; });
+  }
+
+  private receive(id: string, event: SshEvent) {
+    if (this.attempt !== id) return;
+    switch (event.type) {
+      case 'output': this.print(Uint8Array.from(event.bytes)); break;
+      case 'connected': this.update({ status: 'connected', message: undefined, hostKey: undefined }); break;
+      case 'hostKey': this.update({ hostKey: event }); break;
+      case 'warning': this.warn(event.message); break;
+      case 'closed':
+        this.attempt = undefined;
+        this.update({ status: event.error ? 'error' : 'closed', message: event.message, hostKey: undefined });
+        break;
+    }
+  }
+
+  warn(message: string) {
+    this.update({ message });
+  }
+
+  async answer(accept: boolean) {
+    const { hostKey } = this.state;
+    const id = this.attempt;
+    if (!id || !hostKey) return;
+    try {
+      await this.bridge.answer(id, hostKey.fingerprint, accept);
+      if (this.attempt === id && this.state.hostKey === hostKey) this.update({ hostKey: undefined });
+    } catch (error) {
+      if (this.attempt === id) this.warn(String(error));
+    }
+  }
+
+  write(text: string, binary = false) {
+    const id = this.attempt;
+    if (!id || this.state.status !== 'connected') return;
+    const bytes = binary ? Uint8Array.from(text, c => c.charCodeAt(0)) : utf8.encode(text);
+    if (this.inputCount + bytes.length > 512 * 1024) {
+      this.warn('待发送输入超过 512 KB，请缩小粘贴内容');
+      return;
+    }
+    this.inputCount += bytes.length;
+    this.inputQueue = this.inputQueue.then(async () => {
+      for (let offset = 0; offset < bytes.length && this.attempt === id; offset += inputLimit) {
+        await this.bridge.write(id, Array.from(bytes.subarray(offset, offset + inputLimit)));
+      }
+    }).catch(error => {
+      if (this.attempt === id) this.warn(String(error));
+    }).finally(() => { this.inputCount -= bytes.length; });
+  }
+
+  resize(size: Size) {
+    if (size.cols === this.size.cols && size.rows === this.size.rows) return;
+    this.size = size;
+    if (this.attempt && !this.connecting) {
+      const id = this.attempt;
+      void this.bridge.resize(id, size).catch(error => { if (this.attempt === id) this.warn(String(error)); });
+    }
+  }
+
+  toggleHighlight() {
+    const enabled = !this.state.highlight;
+    this.update({ highlight: enabled });
+    if (this.attempt) {
+      const id = this.attempt;
+      void (this.connecting ?? Promise.resolve()).then(() => {
+        if (id === this.attempt) return this.bridge.highlight(id, enabled);
+      }).catch(error => { if (this.attempt === id) this.warn(String(error)); });
+    }
+  }
+
+  disconnect() {
+    const id = this.attempt;
+    this.attempt = undefined;
+    if (id) void this.bridge.close(id).catch(() => undefined);
+  }
+
+  clear() {
+    this.disconnect();
+    this.output = [];
+    this.writer?.('', true);
+    this.update({ status: 'empty', target: undefined, hostKey: undefined, message: undefined });
+  }
+}
+
+export type Layout = 1 | 2 | 3 | 4;
+export interface Tab {
+  id: string;
+  title: string;
+  panes: [Pane, Pane, Pane, Pane];
+  layout: Layout;
+  active: number;
+  horizontal: number;
+  vertical: number;
+  broadcast: boolean;
+}
+
+export function makeTab(bridge: Bridge, title: string): Tab {
+  return {
+    id: newId(), title, panes: [new Pane(bridge), new Pane(bridge), new Pane(bridge), new Pane(bridge)],
+    layout: 1, active: 0, horizontal: 50, vertical: 50, broadcast: false,
+  };
+}
+
+export function paneCount(layout: Layout) { return layout === 4 ? 4 : Math.min(layout, 2); }
+
+export function fuzzy(text: string, query: string) {
+  let offset = 0;
+  const normalized = text.toLowerCase();
+  for (const character of query.trim().toLowerCase()) {
+    if (character === ' ') continue;
+    const next = normalized.indexOf(character, offset);
+    if (next < 0) return false;
+    offset = next + 1;
+  }
+  return true;
+}
