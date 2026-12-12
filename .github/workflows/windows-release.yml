@@ -35,8 +35,24 @@ jobs:
           npx playwright install chromium --only-shell
           npm run test:ui
       - name: Verify Rust, SSH and SFTP loopback, ConPTY PowerShell, and Windows DPAPI
+        shell: pwsh
         run: |
+          $server = Join-Path $env:SystemRoot 'System32/OpenSSH/sftp-server.exe'
+          if (!(Test-Path $server)) {
+            $archive = Join-Path $env:RUNNER_TEMP 'terminal-openssh.zip'
+            $folder = Join-Path $env:RUNNER_TEMP 'terminal-openssh'
+            Invoke-WebRequest 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip' -OutFile $archive
+            if ((Get-FileHash $archive).Hash -ne 'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957') {
+              throw 'Win32 OpenSSH ZIP hash mismatch.'
+            }
+            Expand-Archive -LiteralPath $archive -DestinationPath $folder
+            $server = Join-Path $folder 'OpenSSH-Win64/sftp-server.exe'
+            $env:TERMINAL_TEST_SFTP_SERVER = $server
+          }
+          if (!(Test-Path $server)) { throw 'No Windows OpenSSH SFTP server executable.' }
+          Write-Host "OpenSSH loopback subprocess: $server"
           cargo fmt --manifest-path src-tauri/Cargo.toml --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
       - name: Verify ConPTY WSL when the runner has a distribution
         shell: pwsh

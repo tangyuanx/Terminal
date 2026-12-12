@@ -1023,11 +1023,10 @@ mod tests {
         use std::path::PathBuf;
         let native = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32/OpenSSH/sftp-server.exe"));
-        let git = std::env::var_os("ProgramFiles")
-            .map(|root| PathBuf::from(root).join("Git/usr/lib/ssh/sftp-server.exe"));
+        let test_server = std::env::var_os("TERMINAL_TEST_SFTP_SERVER").map(PathBuf::from);
         native
             .into_iter()
-            .chain(git)
+            .chain(test_server)
             .find(|path| path.is_file())
             .ok_or_else(|| {
                 std::io::Error::new(

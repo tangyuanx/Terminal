@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fixture } from './fixture';
 
 const pane = (page: Page, index: number) => page.getByRole('region', { name: `窗格 ${index}`, exact: true });
@@ -295,7 +296,13 @@ test('OSC 133 blocks from an isolated shell pin, fold and return to live PTY', a
     false; status=$?; marker "D;$status"
     marker A; printf 'ops@loop:~$ '; marker B
   `;
-  const shellOutput = execFileSync('/bin/sh', ['-c', script], { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+  const windows = process.platform === 'win32';
+  const shell = windows ? join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'bin', 'sh.exe') : '/bin/sh';
+  const shellOutput = execFileSync(shell, ['-c', script], {
+    env: windows ? { SystemRoot: process.env.SystemRoot } : { PATH: '/usr/bin:/bin' },
+    encoding: 'utf8',
+    windowsHide: true,
+  });
   await fixture(page, { shellOutput });
   await connect(page);
   const screen = pane(page, 1).locator('.xterm-screen');
