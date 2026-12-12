@@ -9,7 +9,8 @@ const npm = JSON.parse(await readFile(new URL('../package.json', import.meta.url
 const cargo = await readFile(new URL('../src-tauri/Cargo.toml', import.meta.url), 'utf8');
 const version = app.version;
 const release = process.env.TERMINAL_SIGNED_BUILD === 'true';
-const key = process.env.TERMINAL_UPDATER_PUBLIC_KEY?.trim() || base.publicKey.trim();
+const key = base.publicKey.trim();
+const configuredKey = process.env.TERMINAL_UPDATER_PUBLIC_KEY?.trim();
 const configured = { repository: base.repository, publicKey: release ? key : '' };
 if (!/^\d+\.\d+\.\d+$/.test(version) || npm.version !== version || !cargo.split(/\r?\n/).includes(`version = "${version}"`)) {
   throw new Error('Stable versions in Cargo.toml, package.json and tauri.conf.json must match.');
@@ -19,8 +20,8 @@ if (!/^[\w.-]+\/[\w.-]+$/.test(configured.repository) || (process.env.GITHUB_REP
 }
 
 if (command === 'prepare') {
-  if (release && (!key || !process.env.TAURI_SIGNING_PRIVATE_KEY)) {
-    throw new Error('Signed builds require TERMINAL_UPDATER_PUBLIC_KEY and TAURI_SIGNING_PRIVATE_KEY.');
+  if (release && (!key || (configuredKey && configuredKey !== key))) {
+    throw new Error('The updater public key must match the key committed in release-config.json.');
   }
   const file = process.argv[3];
   if (!file) throw new Error('A Tauri configuration overlay path is required.');

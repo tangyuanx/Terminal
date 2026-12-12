@@ -1,4 +1,4 @@
-export type Auth = 'password' | 'key';
+export type Auth = 'password' | 'key' | 'agent';
 export interface Connection {
   name: string;
   host: string;
@@ -6,6 +6,7 @@ export interface Connection {
   username: string;
   auth: Auth;
   keyPath: string;
+  jumpProfile?: string;
 }
 export interface Profile extends Connection {
   id: string;
@@ -13,9 +14,9 @@ export interface Profile extends Connection {
   hasSecret: boolean;
 }
 export type SecretEdit = { action: 'keep' | 'clear' } | { action: 'replace'; value: string };
-export type Target = { connection: Connection; savedId?: string; secret?: string };
+export type Target = { connection: Connection; savedId?: string; secret?: string; skipStored?: boolean; local?: 'powershell' | 'wsl' };
 
-export type Rule = { enabled: boolean; pattern: string; regex: boolean; color: string; scope: 'word' | 'line' };
+export type Rule = { name?: string; enabled: boolean; pattern: string; regex: boolean; caseSensitive?: boolean; color: string; scope: 'word' | 'line' };
 export type Settings = {
   logs: { enabled: boolean; stripAnsi: boolean; timestamps: boolean; rotateMb: number; directory: string };
   highlight: boolean;
@@ -24,7 +25,9 @@ export type Settings = {
 };
 export interface Size { cols: number; rows: number }
 export type HostKey = { type: 'hostKey'; host: string; algorithm: string; fingerprint: string };
-export type SshEvent = HostKey | { type: 'connected' } | { type: 'output'; bytes: number[] }
+export type SecretRequest = { type: 'secretRequired'; host: string; username: string; key: boolean };
+export type SshEvent = HostKey | SecretRequest | { type: 'connected' } | { type: 'output'; bytes: number[] }
+  | { type: 'rtt'; milliseconds: number } | { type: 'exit'; code: number }
   | { type: 'warning'; message: string } | { type: 'closed'; message: string; error: boolean };
 
 export type UpdatePhase = 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'installing' | 'error';
@@ -45,5 +48,6 @@ export interface Bootstrap {
   profiles: Profile[];
   settings: Settings;
   persistentSecrets: boolean;
+  hiddenSmoke?: boolean;
   update: UpdateSnapshot;
 }

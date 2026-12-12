@@ -1,0 +1,459 @@
+use crate::{
+    ansi::{Highlighter, Utf8Chunks},
+    logging,
+    model::{AuthKind, Connection, Settings},
+    ssh::{Event, Sink, Size, current_rules, emit_bytes},
+    store::Store,
+};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use serde::Deserialize;
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::{Instant, sleep_until, timeout},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shell {
+    Powershell,
+    Wsl,
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+fn pty_size(size: Size) -> PtySize {
+    PtySize {
+        rows: size.rows as u16,
+        cols: size.cols as u16,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn shell_command(shell: Shell) -> Result<CommandBuilder> {
+    #[cfg(windows)]
+    {
+        let system =
+            PathBuf::from(std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?)
+                .join("System32");
+        let mut command = match shell {
+            Shell::Powershell => {
+                CommandBuilder::new(system.join("WindowsPowerShell/v1.0/powershell.exe"))
+            }
+            Shell::Wsl => CommandBuilder::new(system.join("wsl.exe")),
+        };
+        if matches!(shell, Shell::Powershell) {
+            command.arg("-NoLogo");
+        }
+        Ok(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shell;
+        let path = std::env::var_os("SHELL")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_file())
+            .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+        let mut command = CommandBuilder::new(path);
+        command.arg("-i");
+        Ok(command)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn interact(
+    shell: Shell,
+    input: mpsc::Receiver<Vec<u8>>,
+    size: watch::Receiver<Size>,
+    highlight: watch::Receiver<bool>,
+    settings: watch::Receiver<Settings>,
+    store: &Store,
+    archive: logging::Archive,
+    sink: &Sink,
+    cancelled: &CancellationToken,
+) -> Result<String> {
+    let config = settings.borrow().clone();
+    let name = match shell {
+        Shell::Powershell => "PowerShell",
+        Shell::Wsl => "WSL",
+    };
+    let source = Connection {
+        name: if cfg!(windows) { name } else { "Shell" }.into(),
+        host: "localhost".into(),
+        port: 0,
+        username: String::new(),
+        auth: AuthKind::Agent,
+        key_path: String::new(),
+        jump_profile: None,
+    };
+    let log = config
+        .logs
+        .enabled
+        .then(|| logging::spawn(store.log_dir(&config), &source, config.logs, archive));
+    run(
+        shell_command(shell)?,
+        input,
+        size,
+        highlight,
+        settings,
+        log,
+        sink,
+        cancelled,
+    )
+    .await
+}
+
+type Recording = (
+    mpsc::Sender<Vec<u8>>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+);
+
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    mut command: CommandBuilder,
+    mut input: mpsc::Receiver<Vec<u8>>,
+    mut size: watch::Receiver<Size>,
+    mut highlight: watch::Receiver<bool>,
+    mut settings: watch::Receiver<Settings>,
+    mut log: Option<Recording>,
+    sink: &Sink,
+    cancelled: &CancellationToken,
+) -> Result<String> {
+    let initial = *size.borrow();
+    let (master, mut child, mut reader, mut writer) = tokio::task::spawn_blocking(move || {
+        command.env("TERM", "xterm-256color");
+        let pair = native_pty_system()
+            .openpty(pty_size(initial))
+            .map_err(|error| error.to_string())?;
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|error| error.to_string())?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|error| error.to_string())?;
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>((pair.master, child, reader, writer))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let (send, mut output) = mpsc::channel(32);
+    let read_task = tokio::task::spawn_blocking(move || {
+        let mut buffer = [0; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(count) => {
+                    if send.blocking_send(buffer[..count].to_vec()).is_err() {
+                        return;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
+    });
+    let (send_input, mut write_queue) = mpsc::channel::<Vec<u8>>(16);
+    let write_task = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        while let Some(bytes) = write_queue.blocking_recv() {
+            writer.write_all(&bytes)?;
+            writer.flush()?;
+        }
+        Ok(())
+    });
+    let master = std::sync::Mutex::new(master);
+    let mut highlighter = Highlighter::new(current_rules(&settings, &highlight));
+    let mut utf8 = Utf8Chunks::default();
+    let mut deadline = None;
+    let result = async {
+        sink(Event::Connected)?;
+        let mut waiting = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => return Ok("本地终端已关闭".into()),
+                Ok(()) = size.changed() => master.lock().unwrap().resize(pty_size(*size.borrow_and_update())).map_err(|error| error.to_string())?,
+                _ = async { match deadline { Some(at) => sleep_until(at).await, None => std::future::pending().await } } => {
+                    deadline = None;
+                    emit_bytes(sink, highlighter.flush())?;
+                }
+                Ok(()) = highlight.changed() => {
+                    emit_bytes(sink, highlighter.flush())?;
+                    highlighter.set_rules(current_rules(&settings, &highlight));
+                }
+                Ok(()) = settings.changed() => {
+                    emit_bytes(sink, highlighter.flush())?;
+                    highlighter.set_rules(current_rules(&settings, &highlight));
+                }
+                result = async { match &mut log { Some((_, task)) => task.await, None => std::future::pending().await } } => {
+                    log = None;
+                    if let Ok(Err(error)) = result { sink(Event::Warning { message: format!("日志写入失败：{error}") })?; }
+                }
+                bytes = output.recv() => match bytes {
+                    Some(bytes) => {
+                        let text = utf8.feed(&bytes);
+                        emit_bytes(sink, highlighter.push(&text))?;
+                        deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(18));
+                        if let Some((sender, _)) = &log {
+                            tokio::select! {
+                                _ = cancelled.cancelled() => return Ok("本地终端已关闭".into()),
+                                _ = sender.send(bytes) => (),
+                            }
+                        }
+                    },
+                    None => {
+                        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                            sink(Event::Exit { code: status.exit_code() })?;
+                            return Ok(format!("本地终端已退出（{}）", status.exit_code()));
+                        }
+                        return Ok("本地终端已关闭".into());
+                    }
+                },
+                bytes = input.recv(), if waiting.is_none() => match bytes {
+                    Some(bytes) => waiting = Some(bytes),
+                    None => return Ok("本地终端已关闭".into()),
+                },
+                permit = send_input.reserve(), if waiting.is_some() => match permit {
+                    Ok(permit) => permit.send(waiting.take().unwrap()),
+                    Err(_) => return Err("本地终端写入已中断".into()),
+                },
+            }
+        }
+    }.await;
+    let _ = emit_bytes(sink, highlighter.push(&utf8.finish()));
+    let _ = emit_bytes(sink, highlighter.finish());
+    if let Some((sender, mut task)) = log {
+        drop(sender);
+        match timeout(Duration::from_secs(3), &mut task).await {
+            Ok(Ok(Err(error))) => {
+                let _ = sink(Event::Warning {
+                    message: format!("日志关闭失败：{error}"),
+                });
+            }
+            Err(_) => task.abort(),
+            _ => (),
+        }
+    }
+    drop(output);
+    drop(send_input);
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill();
+    }
+    // The child is stopped before the master and its blocking reader are released.
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = child.wait();
+        drop(master);
+    })
+    .await;
+    let _ = read_task.await;
+    let _ = write_task.await;
+    result
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    async fn conpty_roundtrip(mut command: CommandBuilder, input_line: &str, marker: &str) {
+        let root = tempfile::tempdir().unwrap();
+        command.cwd(root.path());
+        command.env("USERPROFILE", root.path());
+        let (input, rx) = mpsc::channel(1);
+        let (size, dimensions) = watch::channel(Size { cols: 80, rows: 24 });
+        let (_settings, settings) = watch::channel(Settings::default());
+        let (_highlight, highlight) = watch::channel(false);
+        let (event, mut output) = mpsc::unbounded_channel();
+        let sink: Sink =
+            Arc::new(move |value| event.send(value).map_err(|error| error.to_string()));
+        let cancelled = CancellationToken::new();
+        let task_cancelled = cancelled.clone();
+        let task = tokio::spawn(async move {
+            run(
+                command,
+                rx,
+                dimensions,
+                highlight,
+                settings,
+                None,
+                &sink,
+                &task_cancelled,
+            )
+            .await
+        });
+        let capture = timeout(Duration::from_secs(25), async {
+            assert!(matches!(output.recv().await, Some(Event::Connected)));
+            size.send(Size {
+                cols: 103,
+                rows: 36,
+            })
+            .unwrap();
+            input.send(input_line.as_bytes().to_vec()).await.unwrap();
+            let mut bytes = Vec::new();
+            while let Some(event) = output.recv().await {
+                if let Event::Output { bytes: chunk } = event {
+                    bytes.extend(chunk);
+                    if String::from_utf8_lossy(&bytes).contains(marker) {
+                        break;
+                    }
+                }
+            }
+            bytes
+        })
+        .await;
+        cancelled.cancel();
+        timeout(Duration::from_secs(10), task)
+            .await
+            .expect("ConPTY cleanup timed out")
+            .unwrap()
+            .unwrap();
+        let captured = capture.expect("ConPTY output timed out");
+        assert!(
+            String::from_utf8_lossy(&captured).contains(marker),
+            "{captured:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_conpty_powershell_input_output_and_resize() {
+        let mut command = shell_command(Shell::Powershell).unwrap();
+        command.arg("-NoProfile");
+        conpty_roundtrip(
+            command,
+            "[Console]::WriteLine(('pty-{0}x{1}' -f [Console]::WindowWidth,[Console]::WindowHeight))\r",
+            "pty-103x36",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a preinstalled WSL distribution"]
+    async fn native_conpty_wsl_input_output() {
+        let mut command = shell_command(Shell::Wsl).unwrap();
+        command.args(["--exec", "/bin/sh", "-i"]);
+        conpty_roundtrip(
+            command,
+            "printf '%s%s\\n' wsl- pty-roundtrip\r",
+            "wsl-pty-roundtrip",
+        )
+        .await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn isolated_pty_passes_shell_integration_markers() {
+        let root = tempfile::tempdir().unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"printf '\x1b]133;A\x07fixture$ \x1b]133;B\x07false
+\x1b]133;C\x07'; false; printf '\x1b]133;D;%s\x07' "$?""#,
+        ]);
+        command.cwd(root.path());
+        command.env("HOME", root.path());
+        let (_input, rx) = mpsc::channel(1);
+        let (_size, dimensions) = watch::channel(Size { cols: 80, rows: 24 });
+        let (_settings_tx, settings) = watch::channel(Settings::default());
+        let (_highlight_tx, highlight) = watch::channel(true);
+        let (event, mut output) = mpsc::unbounded_channel();
+        let sink: Sink =
+            Arc::new(move |value| event.send(value).map_err(|error| error.to_string()));
+        run(
+            command,
+            rx,
+            dimensions,
+            highlight,
+            settings,
+            None,
+            &sink,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        drop(sink);
+        let mut bytes = Vec::new();
+        while let Some(event) = output.recv().await {
+            if let Event::Output { bytes: chunk } = event {
+                bytes.extend(chunk);
+            }
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("\x1b]133;B\x07false"), "{text:?}");
+        assert!(text.contains("\x1b]133;D;1\x07"), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn isolated_local_pty_roundtrip_resize_and_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-i"]);
+        command.cwd(root.path());
+        command.env_remove("ENV");
+        command.env_remove("BASH_ENV");
+        command.env("HOME", root.path());
+        command.env("PS1", "fixture-pty$ ");
+        let (input, rx) = mpsc::channel(8);
+        let (size, dimensions) = watch::channel(Size { cols: 80, rows: 24 });
+        let (event, mut output) = mpsc::unbounded_channel();
+        let sink: Sink =
+            Arc::new(move |value| event.send(value).map_err(|error| error.to_string()));
+        let cancelled = CancellationToken::new();
+        let (settings_tx, settings) = watch::channel(Settings::default());
+        let (highlight_tx, highlight) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _hold_senders = (settings_tx, highlight_tx);
+            run(
+                command, rx, dimensions, highlight, settings, None, &sink, &cancelled,
+            )
+            .await
+        });
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), output.recv())
+                .await
+                .unwrap(),
+            Some(Event::Connected)
+        ));
+        size.send(Size {
+            cols: 103,
+            rows: 36,
+        })
+        .unwrap();
+        input
+            .send(
+                b"stty size; printf '%s%s\n' pty- roundtrip; exit 7
+"
+                .to_vec(),
+            )
+            .await
+            .unwrap();
+        let captured = tokio::time::timeout(Duration::from_secs(6), async {
+            let mut bytes = Vec::new();
+            while let Some(event) = output.recv().await {
+                if let Event::Output { bytes: chunk } = event {
+                    bytes.extend(chunk);
+                }
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+        .await
+        .unwrap();
+        assert!(captured.contains("pty-roundtrip"), "{captured:?}");
+        assert!(captured.contains("36 103"), "{captured:?}");
+        assert!(task.await.unwrap().unwrap().contains("7"));
+    }
+}

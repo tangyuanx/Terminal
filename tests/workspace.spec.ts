@@ -1,203 +1,336 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { fixture } from './fixture';
 
 const pane = (page: Page, index: number) => page.getByRole('region', { name: `窗格 ${index}`, exact: true });
-const sidebar = (page: Page) => page.getByRole('complementary', { name: '会话管理栏' });
+const sidebar = (page: Page) => page.getByRole('complementary', { name: '主机抽屉' });
+const files = (page: Page) => page.getByRole('complementary', { name: '文件传输抽屉' });
 const commands = (page: Page, command: string) => page.evaluate(cmd =>
   (window as any).terminalFixture.calls.filter((entry: { cmd: string }) => entry.cmd === cmd), command);
 
-async function shot(page: Page, name: string, connected: number[] = []) {
+async function shot(page: Page, name: string, visibleTerminals: number[] = []) {
   const destination = process.env.TERMINAL_CAPTURE;
-  if (!destination && !connected.length) return;
-  const regions = await Promise.all(connected.map(async index => {
-    return (await pane(page, index).locator('.terminal-host').boundingBox())!;
-  }));
-  let capture: Buffer | undefined;
-  if (connected.length) await expect.poll(async () => {
-    const frame = await page.screenshot({ animations: 'disabled', caret: 'hide' });
-    const ready = await page.evaluate(async ({ png, regions }) => {
-      const image = await createImageBitmap(new Blob([Uint8Array.from(atob(png), c => c.charCodeAt(0))]));
-      const canvas = new OffscreenCanvas(image.width, image.height);
-      const context = canvas.getContext('2d')!;
-      context.drawImage(image, 0, 0);
-      image.close();
-      return regions.every(({ x, y, width, height }) => {
-        const { data } = context.getImageData(x + 5, y + 5, width - 10, height - 10);
-        let foreground = 0;
-        for (let i = 0; i < data.length; i += 4) {
-          if (data[i] > 140 && data[i + 1] > 140 && data[i + 2] > 140) foreground += 1;
-        }
-        return foreground > 250;
-      });
-    }, { png: frame.toString('base64'), regions });
-    if (ready) capture = frame;
-    return ready;
-  }).toBe(true);
-  if (destination) {
-    await mkdir(destination, { recursive: true });
-    const frame = capture ?? await page.screenshot({ animations: 'disabled', caret: 'hide' });
-    await writeFile(`${destination}/${name}.png`, frame);
+  if (!destination && !visibleTerminals.length) return;
+  let png: Buffer | undefined;
+  if (visibleTerminals.length) {
+    await expect.poll(async () => {
+      const regions = await Promise.all(visibleTerminals.map(index => pane(page, index).locator('.xterm-screen').boundingBox()));
+      if (regions.some(region => !region)) return false;
+      const capture = await page.screenshot({ animations: 'disabled', caret: 'hide' });
+      const painted = await page.evaluate(async ({ base64, regions }) => {
+        const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(base64), c => c.charCodeAt(0))]));
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+        const context = canvas.getContext('2d')!;
+        context.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        return regions.every(region => {
+          if (!region) return false;
+          const pixels = context.getImageData(region.x, region.y, Math.max(1, region.width - 16), Math.min(200, region.height)).data;
+          const background = (pixels[0] + pixels[1] + pixels[2]) / 3;
+          let foreground = 0;
+          for (let i = 0; i < pixels.length; i += 4) {
+            const brightness = (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3;
+            if (Math.abs(brightness - background) > 45) foreground++;
+          }
+          return foreground > 250;
+        });
+      }, { base64: capture.toString('base64'), regions });
+      if (painted) png = capture;
+      return painted;
+    }).toBe(true);
   }
+  if (!destination) return;
+  await mkdir(destination, { recursive: true });
+  const path = `${destination}/${name}.png`;
+  if (png) await writeFile(path, png);
+  else await page.screenshot({ path, animations: 'disabled', caret: 'hide' });
 }
 
-test('split geometry, hidden sessions, tabs, terminal search and broadcast', async ({ page }) => {
-  await fixture(page);
-  await expect(pane(page, 1)).toContainText('连接到 SSH 主机');
-  await shot(page, '01-empty');
-  await sidebar(page).getByRole('button', { name: /生产网关 ops/ }).dblclick();
-  await expect(pane(page, 1)).toContainText('已连接');
+async function connect(page: Page, name = '生产网关') {
+  await page.getByRole('button', { name: '快捷连接', exact: true }).first().click();
+  await page.getByRole('dialog', { name: '快捷连接' }).getByRole('button', { name: new RegExp(name) }).click();
+  await expect(page.getByText('SSH 已连接', { exact: true })).toBeVisible();
   await expect(pane(page, 1).locator('.xterm-screen')).toBeVisible();
-  await shot(page, '02-terminal', [1]);
+}
 
-  await page.keyboard.press('Control+Shift+Digit2');
-  await expect(pane(page, 2)).toContainText('克隆当前连接');
-  await pane(page, 2).getByRole('button', { name: '选择会话' }).click();
-  const quick = page.getByRole('dialog', { name: '快捷连接' });
-  await quick.getByRole('textbox').fill('a02');
-  await quick.getByRole('button', { name: /API 服务/ }).click();
-  await expect(pane(page, 2)).toContainText('API 服务');
-  await expect(pane(page, 2)).toContainText('已连接');
-  const divider = page.getByRole('separator', { name: '左右分屏分割线' });
-  const bounds = (await divider.boundingBox())!;
-  await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(bounds.x + 65, bounds.y + bounds.height / 2, { steps: 4 });
-  await page.mouse.up();
-  await expect.poll(() => divider.getAttribute('aria-valuenow')).not.toBe('50');
-  await expect.poll(async () => (await commands(page, 'ssh_resize')).length).toBeGreaterThan(2);
-  await shot(page, '03-two-panes', [1, 2]);
+test('production chrome, drawers, moving live sessions, split resize, zoom and broadcast', async ({ page }) => {
+  await fixture(page);
+  await expect(page.locator('.titlebar')).toHaveCSS('height', '40px');
+  await expect(page.locator('.status')).toHaveCSS('height', '24px');
+  await page.getByRole('button', { name: '最小化窗口' }).click();
+  await page.getByRole('button', { name: '最大化或还原窗口' }).click();
+  expect((await commands(page, 'window_action')).map(entry => entry.params.action)).toEqual(['minimize', 'maximize']);
+  await connect(page);
+  await expect(pane(page, 1).locator('.xterm-rows')).toContainText('accepted authentication');
+  await shot(page, '01-dark-single', [1]);
 
-  await page.getByRole('button', { name: '四分屏' }).click();
-  await pane(page, 3).getByRole('button', { name: '克隆当前连接' }).click();
-  await expect(pane(page, 3)).toContainText('已连接');
-  await expect(pane(page, 4)).toContainText('空窗格');
-  await shot(page, '04-four-panes', [1, 2, 3]);
-  await page.keyboard.press('Control+Shift+Digit3');
-  await expect(page.getByRole('separator', { name: '上下分屏分割线' })).toBeVisible();
-  await expect(pane(page, 3)).toHaveCount(0);
-  await page.getByRole('button', { name: '四分屏' }).click();
-  await expect(pane(page, 3)).toContainText('已连接');
-  expect(await commands(page, 'ssh_close')).toHaveLength(0);
-  expect(await commands(page, 'ssh_start')).toHaveLength(3);
-
-  await pane(page, 1).getByRole('button', { name: '搜索终端' }).click();
-  await pane(page, 1).getByRole('textbox', { name: '终端搜索内容' }).fill('not-present');
-  await expect(pane(page, 1)).toContainText('无匹配');
-  await pane(page, 1).getByRole('textbox', { name: '终端搜索内容' }).fill('worker');
-  await expect(pane(page, 1).getByText('无匹配')).toHaveCount(0);
-  await pane(page, 1).getByRole('button', { name: '关闭搜索' }).click();
-
-  await page.getByRole('button', { name: '广播关闭' }).click();
-  await expect(page.getByText('当前标签页正在广播。', { exact: false })).toBeVisible();
-  await pane(page, 1).locator('.xterm-screen').click({ position: { x: 120, y: 30 } });
-  await page.keyboard.type('x');
-  await expect.poll(async () => (await commands(page, 'ssh_input')).length).toBe(3);
-  await page.getByRole('button', { name: '新建标签页' }).click();
-  await expect(page.getByRole('button', { name: '广播关闭' })).toBeVisible();
-  await expect(pane(page, 1)).toContainText('空窗格');
-  await page.getByRole('tab', { name: '工作区 1' }).click();
-  await expect(pane(page, 3)).toContainText('已连接');
-  await pane(page, 3).getByRole('button', { name: '关闭窗格连接' }).click();
-  await expect(pane(page, 3)).toContainText('空窗格');
-  await expect.poll(async () => (await commands(page, 'ssh_close')).length).toBe(1);
-  await page.getByRole('button', { name: '折叠会话管理栏' }).click();
+  await page.keyboard.press('Control+b');
+  await expect(sidebar(page)).toHaveCSS('width', '280px');
+  await expect(sidebar(page)).toHaveClass(/overlay/);
+  await pane(page, 1).click({ position: { x: 800, y: 170 } });
   await expect(sidebar(page)).toHaveCount(0);
+  await page.getByRole('button', { name: '主机侧栏' }).click();
+  await sidebar(page).getByRole('button', { name: '固定抽屉' }).click();
+  await expect(sidebar(page)).not.toHaveClass(/overlay/);
+  const host = sidebar(page).getByRole('button', { name: /API 服务 deploy/ });
+  const transfer = await page.evaluateHandle(() => new DataTransfer());
+  await host.dispatchEvent('dragstart', { dataTransfer: transfer });
+  const rectangle = (await pane(page, 1).boundingBox())!;
+  await pane(page, 1).dispatchEvent('dragover', { dataTransfer: transfer, clientX: rectangle.x + rectangle.width - 10, clientY: rectangle.y + rectangle.height / 2 });
+  await expect(page.getByText('向右分屏', { exact: true })).toBeVisible();
+  await shot(page, '02-host-drawer-drop');
+  await pane(page, 1).dispatchEvent('drop', { dataTransfer: transfer });
+  await expect(pane(page, 2)).toContainText('API 服务');
+  const divider = page.getByRole('separator', { name: '左右分屏分割线' });
+  await divider.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(divider).toHaveAttribute('aria-valuenow', '53');
+  await sidebar(page).getByRole('button', { name: '收起抽屉' }).click();
+
+  await pane(page, 1).locator('.xterm-screen').click();
+  await page.keyboard.press('Control+Shift+z');
+  await expect(pane(page, 2)).toHaveCount(0);
+  await page.keyboard.press('Control+Shift+z');
+  await expect(pane(page, 2)).toBeVisible();
+  await pane(page, 2).locator('.ph').dispatchEvent('dragstart', { dataTransfer: transfer });
+  await page.locator('.titlebar').dispatchEvent('dragover', { dataTransfer: transfer });
+  await page.locator('.titlebar').dispatchEvent('drop', { dataTransfer: transfer });
+  await expect(page.getByRole('tab', { name: 'API 服务' })).toHaveAttribute('aria-selected', 'true');
+  expect(await commands(page, 'ssh_start')).toHaveLength(2);
+  expect(await commands(page, 'ssh_close')).toHaveLength(0);
+  await page.getByRole('tab', { name: 'API 服务' }).dblclick();
+  await page.getByRole('textbox', { name: '标签页名称' }).fill('API 联调');
+  await page.getByRole('textbox', { name: '标签页名称' }).press('Enter');
+  await expect(page.getByRole('tab', { name: 'API 联调' })).toBeVisible();
+  await page.getByRole('tab', { name: '生产网关' }).click();
+  await page.getByRole('button', { name: '主机侧栏' }).click();
+  for (const name of ['预发布', '日志节点', 'API 服务']) {
+    const host = sidebar(page).locator('.profile-row').filter({ hasText: name });
+    await host.dispatchEvent('dragstart', { dataTransfer: transfer });
+    const area = (await pane(page, 1).boundingBox())!;
+    await pane(page, 1).dispatchEvent('dragover', { dataTransfer: transfer, clientX: area.x + area.width - 10, clientY: area.y + area.height / 2 });
+    await pane(page, 1).dispatchEvent('drop', { dataTransfer: transfer });
+  }
+  await sidebar(page).getByRole('button', { name: '收起抽屉' }).click();
+  await expect(pane(page, 4).locator('.xterm-screen')).toBeVisible();
+  for (const index of [1, 2, 3, 4]) await expect(pane(page, index).locator('.xterm-rows')).toContainText('accepted authentication');
+  await shot(page, '05-quad', [1, 2, 3, 4]);
+  await page.getByRole('button', { name: '广播', exact: true }).click();
+  await expect(page.getByRole('button', { name: '广播到 4 个窗格' })).toBeVisible();
+  await pane(page, 1).locator('.xterm-screen').click();
+  await page.keyboard.type('x');
+  await expect.poll(async () => (await commands(page, 'ssh_input')).length).toBe(4);
+  await page.getByRole('tab', { name: 'API 联调' }).click({ button: 'middle' });
+  await expect(page.getByRole('tab', { name: 'API 联调' })).toHaveCount(0);
+  await expect.poll(async () => (await commands(page, 'ssh_close')).length).toBe(1);
 });
 
-test('session management, host confirmation, direct connection and rule settings', async ({ page }) => {
-  await page.addInitScript(() => {
-    const getContext = HTMLCanvasElement.prototype.getContext;
-    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...options: unknown[]) {
-      return type === 'webgl2' ? null : Reflect.apply(getContext, this, [type, ...options]);
-    } as typeof getContext;
-  });
+test('inline credentials, settings, search and genuine xterm buffer log export', async ({ page }) => {
   await fixture(page, { hostKey: true, unavailable: true });
-  await sidebar(page).getByRole('textbox').fill('api02');
-  await expect(sidebar(page).getByRole('button', { name: /API 服务 deploy/ })).toBeVisible();
-  await expect(sidebar(page).getByRole('button', { name: /生产网关 ops/ })).toHaveCount(0);
-  await page.getByRole('button', { name: '清空筛选' }).click();
-  await page.getByRole('button', { name: '新建会话' }).click();
-  let dialog = page.getByRole('dialog');
-  await dialog.getByLabel('会话名称').fill('实验主机');
-  await dialog.getByLabel('分组').fill('实验室');
-  await dialog.getByLabel('主机', { exact: true }).fill('lab.example');
-  await dialog.getByLabel('用户名').fill('lab');
-  await dialog.getByLabel('密码', { exact: true }).fill('fixture-password');
-  await dialog.getByRole('button', { name: '保存会话' }).click();
-  await sidebar(page).getByRole('button', { name: /实验主机 lab/ }).dblclick();
-  await expect(pane(page, 1)).toContainText('SHA256:fixtureFingerprintForHeadlessTest');
-  await pane(page, 1).getByRole('button', { name: '信任并连接' }).click();
-  await expect(pane(page, 1)).toContainText('已连接');
+  await page.keyboard.press('Control+Shift+t');
+  await page.getByRole('textbox', { name: '输入命令或连接地址' }).fill('user@direct.example:2222');
+  await page.getByRole('textbox', { name: '输入命令或连接地址' }).press('Enter');
+  await expect(page.getByText(/SHA256:fixtureFingerprint/)).toBeVisible();
+  await shot(page, '11-inline-fingerprint');
+  await page.getByRole('button', { name: '信任并连接' }).click();
+  await page.getByRole('textbox', { name: '密码' }).fill('fixture-password');
+  await page.getByRole('button', { name: '连接', exact: true }).click();
   await expect(pane(page, 1).locator('.xterm-rows')).toContainText('accepted authentication');
-  await pane(page, 1).locator('.xterm-screen').click({ button: 'right', position: { x: 100, y: 45 } });
-  await expect.poll(async () => (await commands(page, 'clipboard_read')).length).toBe(1);
-  await expect.poll(async () => (await commands(page, 'ssh_input')).length).toBe(1);
+  await pane(page, 1).locator('.xterm-screen').click();
   await page.keyboard.insertText('终端');
-  await expect.poll(async () => (await commands(page, 'ssh_input')).length).toBe(2);
+  await expect.poll(async () => (await commands(page, 'ssh_input')).length).toBe(1);
   expect((await commands(page, 'ssh_input')).at(-1).params.bytes).toEqual([...Buffer.from('终端')]);
-  await pane(page, 1).getByRole('button', { name: '重新连接' }).click();
-  await pane(page, 1).getByRole('button', { name: '信任并连接' }).click();
-  await expect(pane(page, 1).locator('.xterm-rows')).toContainText('accepted authentication');
-  await expect(pane(page, 1).locator('.xterm-rows')).not.toContainText('终端');
-  await page.getByRole('button', { name: '管理 实验主机' }).click();
-  await page.getByRole('button', { name: '复制', exact: true }).click();
-  await page.getByRole('button', { name: '保存会话' }).click();
-  await expect(sidebar(page).getByText('实验主机 副本', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '管理 实验主机 副本' }).click();
-  await page.getByRole('button', { name: '编辑', exact: true }).click();
-  await page.getByLabel('已保存凭据').selectOption('clear');
-  await page.getByRole('button', { name: '保存会话' }).click();
-  await page.getByRole('button', { name: '管理 实验主机 副本' }).click();
-  await page.getByRole('button', { name: '删除', exact: true }).click();
-  await page.getByRole('button', { name: '删除会话', exact: true }).click();
-  await expect(sidebar(page).getByText('实验主机 副本', { exact: true })).toHaveCount(0);
-
-  await page.getByRole('button', { name: '打开设置' }).click();
-  dialog = page.getByRole('dialog', { name: '设置' });
-  await dialog.getByRole('button', { name: 'ANSI 高亮' }).click();
-  await shot(page, '05-highlight-settings');
-  await dialog.getByRole('button', { name: '添加规则' }).click();
-  await dialog.getByLabel('匹配内容 5').fill('http [45][0-9]{2}');
-  await dialog.getByLabel('匹配类型 5').selectOption('regex');
-  await dialog.getByLabel('着色范围 5').selectOption('line');
-  await dialog.getByRole('button', { name: '上移规则 5' }).click();
-  await expect(dialog.getByLabel('匹配内容 4')).toHaveValue('http [45][0-9]{2}');
-  await dialog.getByLabel('启用规则 4').uncheck();
-  await dialog.getByRole('button', { name: '保存设置' }).click();
+  await page.keyboard.press('Control+f');
+  await page.getByRole('textbox', { name: '终端搜索内容' }).fill('worker');
+  await expect(page.locator('.find-n')).toContainText('/');
+  await page.getByRole('button', { name: '只看告警' }).click();
+  await expect(page.getByLabel('警告与错误')).toContainText('upstream timed out');
+  await page.getByRole('button', { name: '只看告警' }).click();
+  await page.getByRole('button', { name: '关闭搜索' }).click();
+  const output = pane(page, 1).locator('.xterm-screen');
+  await output.click({ button: 'right' });
+  await page.getByRole('button', { name: '添加为高亮规则' }).click();
   await expect.poll(async () => (await commands(page, 'save_settings')).length).toBe(1);
+  await output.click({ button: 'right' });
+  await page.getByRole('button', { name: '查看会话日志' }).click();
+  const log = page.getByRole('dialog', { name: '会话日志预览' });
+  await expect(log).toContainText('upstream timed out');
+  await expect(log.getByRole('button', { name: '会话档案' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(log).toContainText('older archived line');
+  await log.getByRole('button', { name: '导出完整 .log' }).click();
+  await expect.poll(async () => (await commands(page, 'archive_export')).length).toBe(1);
+  await log.getByRole('button', { name: '当前终端缓冲区' }).click();
+  const download = page.waitForEvent('download');
+  await log.getByRole('button', { name: '导出缓冲区 .log' }).click();
+  const exported = await download;
+  expect(exported.suggestedFilename()).toMatch(/\.log$/);
+  expect(await readFile((await exported.path())!, 'utf8')).toContain('upstream timed out');
+  await log.getByRole('button', { name: '关闭日志预览' }).click();
 
-  await page.getByRole('button', { name: '上下分屏' }).click();
-  await pane(page, 2).getByRole('button', { name: '临时直连' }).click();
-  dialog = page.getByRole('dialog', { name: '临时直连' });
-  await dialog.getByLabel('主机', { exact: true }).fill('direct.example');
-  await dialog.getByLabel('用户名').fill('user');
-  await dialog.getByLabel('认证方式').selectOption('key');
-  await dialog.getByLabel('私钥文件').fill('/fixture/ssh/key');
-  await dialog.getByLabel('私钥口令（可选）').fill('fixture-passphrase');
-  await dialog.getByRole('button', { name: '连接', exact: true }).click();
-  await pane(page, 2).getByRole('button', { name: '拒绝连接' }).click();
-  await expect(pane(page, 2)).toContainText('连接失败');
-  const start = (await commands(page, 'ssh_start')).at(-1).params;
-  expect(start.connection).toMatchObject({ host: 'direct.example', auth: 'key', port: 22 });
-  expect(start.secret).toBe('fixture-passphrase');
-  await page.getByRole('button', { name: '版本 v0.1.0 与更新' }).click();
-  await expect(page.getByRole('complementary', { name: '更新详情' })).toContainText('缺少签名公钥');
-  await expect(page.getByRole('button', { name: '检查更新' })).toHaveCount(0);
-  await page.getByRole('button', { name: 'GitHub Releases' }).click();
-  expect(await commands(page, 'open_releases')).toHaveLength(1);
+  await page.keyboard.press('Control+,');
+  const settings = page.getByLabel('设置', { exact: true });
+  await expect(settings.getByRole('heading', { name: '高亮规则' })).toBeVisible();
+  await shot(page, '06-highlights');
+  await settings.getByRole('button', { name: '添加规则' }).click();
+  await settings.getByLabel('匹配内容 6').fill('http [45][0-9]{2}');
+  await settings.getByLabel('匹配类型 6').selectOption('regex');
+  await settings.getByLabel('规则 6 区分大小写').click();
+  await settings.getByRole('button', { name: '保存设置' }).click();
+  expect((await commands(page, 'save_settings')).at(-1).params.settings.rules.at(-1)).toMatchObject({ regex: true, caseSensitive: true });
+  await page.keyboard.press('Control+,');
+  for (const section of ['会话记录', '主机', '命令片段', '键盘快捷键', '关于', '外观']) {
+    await settings.getByRole('navigation').getByRole('button', { name: section, exact: true }).click();
+    await expect(settings.getByRole('heading', { name: section, exact: true })).toBeVisible();
+    if (section === '会话记录') await shot(page, '15-settings-logs');
+    if (section === '键盘快捷键') {
+      await settings.getByRole('button', { name: '录制 命令面板' }).click();
+      await page.keyboard.press('Control+Alt+p');
+      await expect(settings.getByRole('button', { name: '录制 命令面板' })).toHaveText('Ctrl+Alt+P');
+    }
+  }
+  await shot(page, '16-settings-appearance');
+  await settings.getByRole('button', { name: '浅色', exact: true }).click();
+  await settings.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(page.locator('.workspace')).toHaveAttribute('data-theme', 'light');
+  await shot(page, '07-light-single', [1]);
+  await output.click();
+  await page.keyboard.press('Control+f');
+  await page.getByRole('textbox', { name: '终端搜索内容' }).fill('worker');
+  await shot(page, '08-light-search');
+  await page.getByRole('button', { name: '关闭搜索' }).click();
+  await page.keyboard.press('Control+Alt+p');
+  await shot(page, '08b-light-command');
+  await page.getByRole('textbox', { name: '输入命令或连接地址' }).fill('@api');
+  await expect(page.getByRole('dialog', { name: '命令面板' }).getByRole('button', { name: /API 服务/ })).toBeVisible();
+});
+
+test('SFTP drawer uses connected session and exposes list, preview, transfer and deletion', async ({ page }) => {
+  await fixture(page);
+  await page.getByRole('button', { name: '文件传输侧栏' }).click();
+  await expect(files(page)).toContainText('切换到已连接的 SSH');
+  await connect(page);
+  await page.getByRole('button', { name: '文件传输侧栏' }).click();
+  await files(page).getByRole('button', { name: '固定抽屉' }).click();
+  await expect(files(page).getByRole('button', { name: /gateway.conf/ })).toBeVisible();
+  await expect(pane(page, 1).locator('.xterm-rows')).toContainText('accepted authentication');
+  await shot(page, '03-sftp-list', [1]);
+  await files(page).getByRole('button', { name: /gateway.conf/ }).click();
+  const preview = page.getByRole('dialog', { name: '远端文件预览' });
+  await expect(preview.getByRole('textbox')).toHaveValue(/listen = 8443/);
+  await shot(page, '04-sftp-preview');
+  await preview.getByRole('textbox').fill('listen = 9443');
+  await preview.getByRole('button', { name: '保存修改' }).click();
+  await expect.poll(async () => (await commands(page, 'sftp_request')).filter(item => item.params.request.kind === 'save').length).toBe(1);
+  await preview.getByRole('button', { name: '关闭文件预览' }).click();
+  await files(page).locator('input[type=file]').setInputFiles({ name: 'isolated.txt', mimeType: 'text/plain', buffer: Buffer.alloc(640 * 1024, 0x58) });
+  const row = files(page).locator('.sftp-row').filter({ hasText: 'isolated.txt' });
+  await expect(row).toBeVisible();
+  await row.hover();
+  expect((await commands(page, 'sftp_upload_chunk')).map(call => call.params.bytes)).toEqual([262144, 262144, 131072]);
+  await row.getByRole('button', { name: '下载 isolated.txt' }).click();
+  await expect(files(page).getByText(/已下载到 .*isolated.txt/)).toBeVisible();
+  await row.hover();
+  await row.getByRole('button', { name: '删除 isolated.txt' }).click();
+  await page.getByRole('dialog', { name: '删除远端文件' }).getByRole('button', { name: '删除', exact: true }).click();
+  await expect(row).toHaveCount(0);
+  await files(page).getByRole('button', { name: '新建文件夹' }).click();
+  await files(page).getByRole('textbox', { name: '新建远端文件夹名称' }).fill('backup');
+  await files(page).getByRole('button', { name: '创建' }).click();
+  await expect(files(page).getByRole('button', { name: /backup/ })).toBeVisible();
+  await page.evaluate(() => (window as any).terminalFixture.sendOutput('\x1b]7;file://gateway/home/ops/backup\x07'));
+  await expect(files(page).getByLabel('远端面包屑')).toContainText('/backup');
+  await files(page).getByRole('button', { name: '输入远端路径' }).click();
+  await files(page).getByRole('textbox', { name: '远端路径' }).fill('/home/ops');
+  await files(page).getByRole('button', { name: '转到' }).click();
+  await expect(files(page).getByRole('button', { name: /gateway.conf/ })).toBeVisible();
+
+});
+
+test('saved profiles and workspaces restore layout through independent sessions', async ({ page }) => {
+  await fixture(page);
+  await page.getByRole('button', { name: '主机侧栏' }).click();
+  await sidebar(page).getByRole('button', { name: '固定抽屉' }).click();
+  await sidebar(page).getByRole('button', { name: '新建主机' }).click();
+  const host = page.getByRole('dialog', { name: '新建会话' });
+  await host.getByLabel('会话名称').fill('实验主机');
+  await host.getByLabel('主机', { exact: true }).fill('lab.example');
+  await host.getByLabel('用户名').fill('fixture');
+  await host.getByLabel('分组').fill('实验室');
+  await host.getByLabel('密码', { exact: true }).fill('fixture-password');
+  await host.getByRole('button', { name: '保存会话' }).click();
+  await expect(sidebar(page).locator('.profile-row').filter({ hasText: '实验主机' })).toBeVisible();
+  await sidebar(page).getByRole('button', { name: '管理 实验主机' }).click();
+  await sidebar(page).getByRole('button', { name: '删除', exact: true }).click();
+  await page.getByRole('button', { name: '删除会话', exact: true }).click();
+  await expect(sidebar(page).locator('.profile-row').filter({ hasText: '实验主机' })).toHaveCount(0);
+  await sidebar(page).getByRole('button', { name: '收起抽屉' }).click();
+  await connect(page);
+  await page.keyboard.press('Alt+Shift+Equal');
+  await expect(pane(page, 2)).toBeVisible();
+  await page.getByRole('button', { name: '主机侧栏' }).click();
+  await sidebar(page).getByRole('button', { name: '将当前分屏保存为工作区' }).click();
+  await sidebar(page).getByRole('textbox', { name: '工作区名称' }).fill('独立工作区');
+  await sidebar(page).getByRole('button', { name: '保存', exact: true }).click();
+  await shot(page, '17-workspace-drawer');
+  await sidebar(page).getByRole('button', { name: '独立工作区', exact: true }).click();
+  await expect(page.getByRole('tab', { name: '独立工作区' })).toHaveAttribute('aria-selected', 'true');
+  await expect(pane(page, 2)).toBeVisible();
+  await page.reload();
+  await expect(page.getByText('已恢复上次工作区')).toBeVisible();
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('SSH 已连接', { exact: true })).toBeVisible();
+  const captured = await page.evaluate(() => JSON.stringify(localStorage));
+  expect(captured).not.toContain('fixture-password');
+});
+
+test('OSC 133 blocks from an isolated shell pin, fold and return to live PTY', async ({ page }) => {
+  const script = String.raw`
+    marker() { printf '\033]133;%s\007' "$1"; }
+    marker A; printf 'ops@loop:~$ '; marker B; printf 'report\r\n'; marker C
+    i=1; while [ "$i" -le 55 ]; do printf 'isolated output line %02d\r\n' "$i"; i=$((i+1)); done
+    marker 'D;0'
+    marker A; printf 'ops@loop:~$ '; marker B; printf 'false\r\n'; marker C
+    false; status=$?; marker "D;$status"
+    marker A; printf 'ops@loop:~$ '; marker B
+  `;
+  const shellOutput = execFileSync('/bin/sh', ['-c', script], { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+  await fixture(page, { shellOutput });
+  await connect(page);
+  const screen = pane(page, 1).locator('.xterm-screen');
+  await screen.hover();
+  await page.mouse.wheel(0, -220);
+  const sticky = page.getByLabel('吸顶命令');
+  await expect(sticky).toContainText('report');
+  await expect(sticky).toContainText('退出码 0');
+  await shot(page, '12-command-sticky');
+  await sticky.getByRole('button', { name: '查看命令块' }).click();
+  const history = page.getByLabel('命令块', { exact: true });
+  await expect(history).toContainText('退出码 1');
+  await history.getByRole('button', { name: '折叠输出', exact: true }).first().click();
+  await expect(history).toContainText('已折叠 55 行输出');
+  await expect(history).not.toContainText('isolated output line 01');
+  await shot(page, '13-command-folded');
+  await history.getByRole('button', { name: '折叠全部输出' }).click();
+  await expect(history.getByRole('button', { name: '展开输出', exact: true })).toHaveCount(2);
+  await history.getByRole('button', { name: '展开全部输出' }).click();
+  await expect(history).toContainText('isolated output line 01');
+  await shot(page, '14-command-expanded');
+  await history.getByRole('button', { name: '返回终端' }).click();
+  await screen.click();
+  await page.keyboard.type('ok');
+  await expect.poll(async () => (await commands(page, 'ssh_input')).length).toBeGreaterThan(0);
 });
 
 test('nonmodal update reminder, snooze, transfer cancellation and separate retries', async ({ page }) => {
   await page.clock.install();
   await fixture(page, { updateFailures: true });
-  await sidebar(page).getByRole('button', { name: /生产网关 ops/ }).dblclick();
-  await expect(pane(page, 1)).toContainText('已连接');
+  await connect(page);
   await page.clock.fastForward(25_050);
   let card = page.getByRole('complementary', { name: '更新提醒' });
   await expect(card).toBeVisible();
-  await shot(page, '06-update-reminder');
+  await shot(page, '09-update-reminder');
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   expect(await commands(page, 'update_check')).toHaveLength(1);
   await card.getByRole('button', { name: '稍后提醒' }).click();
@@ -209,15 +342,15 @@ test('nonmodal update reminder, snooze, transfer cancellation and separate retri
   await card.getByRole('button', { name: '查看详情' }).click();
   const details = page.getByRole('complementary', { name: '更新详情' });
   await expect(details).toContainText('更新内容');
-  await shot(page, '07-update-details');
+  await shot(page, '10-update-details');
   await details.getByRole('button', { name: '下载更新' }).click();
   await page.clock.runFor(500);
   await expect(details.getByRole('progressbar')).toBeVisible();
   await expect(details).toContainText('MB');
   await details.getByRole('button', { name: '收起下载' }).click();
   await expect(details).toHaveCount(0);
-  await pane(page, 1).getByRole('button', { name: '窗格高亮' }).click();
-  await page.getByRole('button', { name: '版本 v0.1.0 与更新' }).click();
+  await page.getByRole('button', { name: '高亮', exact: true }).click();
+  await page.getByRole('button', { name: '版本 v0.2.0 与更新' }).click();
   await details.getByRole('button', { name: '取消下载' }).click();
   await expect(details.getByRole('button', { name: '下载更新' })).toBeVisible();
   await page.clock.runFor(300);

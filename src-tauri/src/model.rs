@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum AuthKind {
     Password,
     Key,
+    Agent,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -16,6 +17,8 @@ pub struct Connection {
     pub username: String,
     pub auth: AuthKind,
     pub key_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_profile: Option<String>,
 }
 
 impl Connection {
@@ -98,9 +101,13 @@ impl Default for LogSettings {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rule {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub enabled: bool,
     pub pattern: String,
     pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
     pub color: String,
     pub scope: Scope,
 }
@@ -135,14 +142,16 @@ impl Default for Settings {
             rules: presets
                 .into_iter()
                 .map(|(pattern, color)| Rule {
+                    name: pattern.split('|').next().unwrap_or_default().into(),
                     enabled: true,
                     pattern: pattern.into(),
                     regex: false,
+                    case_sensitive: false,
                     color: color.into(),
                     scope: Scope::Word,
                 })
                 .collect(),
-            font_size: 14,
+            font_size: 13,
         }
     }
 }

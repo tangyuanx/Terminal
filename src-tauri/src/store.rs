@@ -423,6 +423,7 @@ mod tests {
                 username: "test".into(),
                 auth: AuthKind::Password,
                 key_path: String::new(),
+                jump_profile: None,
             },
         }
     }

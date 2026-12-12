@@ -61,7 +61,7 @@ pub fn compile(rules: &[Rule]) -> Result<Vec<CompiledRule>, String> {
             format!("(?:{})", alternatives.join("|"))
         };
         let regex = RegexBuilder::new(&pattern)
-            .case_insensitive(true)
+            .case_insensitive(!rule.case_sensitive)
             .size_limit(512 * 1024)
             .build()
             .map_err(|e| format!("规则 {} 的正则无效：{e}", index + 1))?;
@@ -72,6 +72,66 @@ pub fn compile(rules: &[Rule]) -> Result<Vec<CompiledRule>, String> {
         });
     }
     Ok(compiled)
+}
+
+#[derive(serde::Serialize)]
+pub struct PreviewSpan {
+    text: String,
+    color: Option<String>,
+}
+
+pub fn preview(
+    rules: &[Rule],
+    lines: &[String],
+    enabled: bool,
+) -> Result<Vec<Vec<PreviewSpan>>, String> {
+    if lines.len() > 8 || lines.iter().any(|line| line.len() > 512) {
+        return Err("高亮预览文本超过上限".into());
+    }
+    let compiled = compile(rules)?;
+    let colors = rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .map(|rule| &rule.color)
+        .collect::<Vec<_>>();
+    Ok(lines
+        .iter()
+        .map(|line| {
+            let mut styles = vec![None; line.len()];
+            if enabled {
+                for (id, rule) in compiled.iter().enumerate() {
+                    for found in rule.regex.find_iter(line) {
+                        let (start, end) = if rule.scope == Scope::Line {
+                            (0, line.len())
+                        } else {
+                            (found.start(), found.end())
+                        };
+                        for style in &mut styles[start..end] {
+                            *style = style.or(Some(id));
+                        }
+                        if rule.scope == Scope::Line {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut spans = Vec::new();
+            let mut start = 0;
+            while start < styles.len() {
+                let mut end = start + 1;
+                while end < styles.len() && styles[end] == styles[start] {
+                    end += 1;
+                }
+                let color = styles[start].map(|id| colors[id].to_owned());
+                spans.push(PreviewSpan {
+                    text: line[start..end].to_owned(),
+                    color,
+                });
+                start = end;
+            }
+            spans
+        })
+        .collect())
 }
 
 fn word_char(c: char) -> bool {
@@ -521,6 +581,34 @@ mod tests {
     }
 
     #[test]
+    fn case_sensitive_matches_and_preview_preserve_unicode_boundaries() {
+        let rules = vec![Rule {
+            name: "大写".into(),
+            enabled: true,
+            pattern: "ERROR|中文".into(),
+            regex: true,
+            case_sensitive: true,
+            color: "#e58a8a".into(),
+            scope: Scope::Word,
+        }];
+        let line = "error ERROR 中文";
+        let result = preview(&rules, &[line.into()], true).unwrap();
+        let chunks = &result[0];
+        assert_eq!(chunks[0].text, "error ");
+        assert!(chunks[0].color.is_none());
+        assert_eq!(chunks[1].text, "ERROR");
+        assert_eq!(chunks[3].text, "中文");
+        assert_eq!(chunks[3].color.as_deref(), Some("#e58a8a"));
+        let mut highlighter = Highlighter::new(compile(&rules).unwrap());
+        let output = process(&mut highlighter, &[b"error ERROR\n"]);
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .starts_with("error \x1b[38;2;229;138;138mERROR")
+        );
+    }
+
+    #[test]
     fn alternate_screen_47_1047_and_1049_bypasses_until_exit() {
         for mode in ["47", "1047", "1049"] {
             let mut hl = preset();
@@ -550,17 +638,21 @@ mod tests {
     fn regex_line_priority_prompt_flush_unicode_and_bounded_buffers() {
         let rules = [
             Rule {
+                name: String::new(),
                 enabled: true,
                 pattern: "severity=[45][0-9]{2}".into(),
                 color: "#01aABE".into(),
                 regex: true,
+                case_sensitive: false,
                 scope: Scope::Line,
             },
             Rule {
+                name: String::new(),
                 enabled: true,
                 pattern: "错误|ERROR".into(),
                 color: "#ff0000".into(),
                 regex: false,
+                case_sensitive: false,
                 scope: Scope::Word,
             },
         ];

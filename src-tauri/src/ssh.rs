@@ -15,22 +15,23 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, String>;
-type Sink = Arc<dyn Fn(Event) -> Result<()> + Send + Sync>;
+pub(crate) type Sink = Arc<dyn Fn(Event) -> Result<()> + Send + Sync>;
 const DISPLAY_DELAY: Duration = Duration::from_millis(18);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+const FILE_CHANNELS: u32 = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct Size {
-    cols: u32,
-    rows: u32,
+    pub(crate) cols: u32,
+    pub(crate) rows: u32,
 }
 
 impl Size {
@@ -50,7 +51,18 @@ pub enum Event {
         algorithm: String,
         fingerprint: String,
     },
+    SecretRequired {
+        host: String,
+        username: String,
+        key: bool,
+    },
     Connected,
+    Rtt {
+        milliseconds: u64,
+    },
+    Exit {
+        code: u32,
+    },
     Output {
         bytes: Vec<u8>,
     },
@@ -68,8 +80,20 @@ struct Session {
     size: watch::Sender<Size>,
     highlight: watch::Sender<bool>,
     decision: Arc<Mutex<Option<Decision>>>,
+    secret: SecretRequest,
     cancelled: CancellationToken,
     finished: CancellationToken,
+    files: Arc<FileChannel>,
+    file_slots: Arc<Semaphore>,
+}
+
+type SecretRequest = Arc<Mutex<Option<oneshot::Sender<Zeroizing<String>>>>>;
+
+type FileChannel = tokio::sync::OnceCell<Arc<client::Handle<HostVerifier>>>;
+
+enum SessionKind {
+    Ssh(Connection, Option<Zeroizing<String>>),
+    Local(crate::local::Shell),
 }
 
 struct Decision {
@@ -79,6 +103,7 @@ struct Decision {
 
 pub struct Sessions {
     entries: Mutex<HashMap<String, Session>>,
+    archives: Mutex<HashMap<String, logging::Archive>>,
     settings: watch::Sender<Settings>,
     stopping: CancellationToken,
     #[cfg(windows)]
@@ -89,6 +114,7 @@ impl Sessions {
     pub fn new(settings: Settings) -> Self {
         Self {
             entries: Mutex::default(),
+            archives: Mutex::default(),
             settings: watch::channel(settings).0,
             stopping: CancellationToken::new(),
             #[cfg(windows)]
@@ -108,11 +134,38 @@ impl Sessions {
         sink: Sink,
     ) -> Result<()> {
         connection.validate()?;
+        self.start_session(
+            id,
+            SessionKind::Ssh(connection, secret),
+            size,
+            highlight,
+            store,
+            sink,
+        )
+    }
+
+    pub fn start_local(
+        self: &Arc<Self>,
+        id: String,
+        shell: crate::local::Shell,
+        size: Size,
+        store: Arc<Store>,
+        sink: Sink,
+    ) -> Result<()> {
+        self.start_session(id, SessionKind::Local(shell), size, true, store, sink)
+    }
+
+    fn start_session(
+        self: &Arc<Self>,
+        id: String,
+        kind: SessionKind,
+        size: Size,
+        enabled: bool,
+        store: Arc<Store>,
+        sink: Sink,
+    ) -> Result<()> {
         if id.is_empty() || id.len() > 100 {
             return Err("连接 ID 无效".into());
-        }
-        if connection.auth == AuthKind::Password && secret.as_ref().is_none_or(|v| v.is_empty()) {
-            return Err("请输入 SSH 密码".into());
         }
         let mut entries = self.entries.lock().unwrap();
         if entries.len() >= 64 {
@@ -127,10 +180,13 @@ impl Sessions {
         }
         let (input, input_rx) = mpsc::channel(64);
         let (size, size_rx) = watch::channel(size.bounded());
-        let (highlight, highlight_rx) = watch::channel(highlight);
+        let (highlight, highlight_rx) = watch::channel(enabled);
         let cancelled = self.stopping.child_token();
         let finished = CancellationToken::new();
         let decision = Arc::new(Mutex::new(None));
+        let files = Arc::new(FileChannel::new());
+        let file_slots = Arc::new(Semaphore::new(FILE_CHANNELS as usize));
+        let secret_request: SecretRequest = Default::default();
         entries.insert(
             id.clone(),
             Session {
@@ -138,54 +194,55 @@ impl Sessions {
                 size,
                 highlight,
                 decision: decision.clone(),
+                secret: secret_request.clone(),
                 cancelled: cancelled.clone(),
                 finished: finished.clone(),
+                files: files.clone(),
+                file_slots: file_slots.clone(),
             },
         );
+        let archive = logging::Archive::default();
+        self.archives
+            .lock()
+            .unwrap()
+            .insert(id.clone(), archive.clone());
         let sessions = self.clone();
         let settings = self.settings.subscribe();
         tauri::async_runtime::spawn(async move {
-            let host = HostVerifier {
-                host: connection.host_id(),
-                store: store.clone(),
-                sink: sink.clone(),
-                decision,
-                cancelled: cancelled.clone(),
-            };
-            let handshake = tokio::select! {
-                _ = cancelled.cancelled() => Ok(None),
-                result = timeout(HANDSHAKE_TIMEOUT, connect(&connection, secret, *size_rx.borrow(), host)) => {
-                    result.map_err(|_| "SSH 握手超时".to_string()).and_then(|inner| inner.map(Some))
-                }
-            };
-            let result = match handshake {
-                Ok(Some((mut handle, channel))) => {
-                    let result = interact(
-                        channel,
+            let result = match kind {
+                SessionKind::Local(shell) => {
+                    crate::local::interact(
+                        shell,
                         input_rx,
                         size_rx,
                         highlight_rx,
                         settings,
                         &store,
-                        &connection,
+                        archive,
                         &sink,
                         &cancelled,
                     )
-                    .await;
-                    let _ = timeout(
-                        Duration::from_secs(2),
-                        handle.disconnect(
-                            Disconnect::ByApplication,
-                            "Terminal closed the session",
-                            "en",
-                        ),
-                    )
-                    .await;
-                    let _ = timeout(Duration::from_secs(2), &mut handle).await;
-                    result
+                    .await
                 }
-                Ok(None) => Ok("连接已关闭".into()),
-                Err(error) => Err(error),
+                SessionKind::Ssh(connection, secret) => {
+                    run_ssh(
+                        connection,
+                        secret,
+                        decision,
+                        secret_request,
+                        files,
+                        file_slots,
+                        input_rx,
+                        size_rx,
+                        highlight_rx,
+                        settings,
+                        &store,
+                        archive,
+                        &sink,
+                        &cancelled,
+                    )
+                    .await
+                }
             };
             let (message, error) = match result {
                 Ok(message) => (message, false),
@@ -196,6 +253,57 @@ impl Sessions {
             finished.cancel();
         });
         Ok(())
+    }
+
+    pub fn archive(&self, id: &str) -> Option<logging::Archive> {
+        self.archives.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn forget_archive(&self, id: &str) {
+        self.archives.lock().unwrap().remove(id);
+    }
+
+    pub async fn file_channel(
+        &self,
+        id: &str,
+    ) -> Result<(
+        russh_sftp::client::SftpSession,
+        CancellationToken,
+        OwnedSemaphorePermit,
+    )> {
+        let (handle, cancelled, slots) = {
+            let entries = self.entries.lock().unwrap();
+            let entry = entries.get(id).ok_or("SSH 会话已断开")?;
+            let handle = entry
+                .files
+                .get()
+                .cloned()
+                .ok_or("当前没有可用的 SSH 连接")?;
+            (handle, entry.cancelled.clone(), entry.file_slots.clone())
+        };
+        let permit = slots
+            .try_acquire_owned()
+            .map_err(|_| "当前 SSH 会话的 SFTP 通道已用完")?;
+        let open = async {
+            let mut channel = handle
+                .channel_open_session()
+                .await
+                .map_err(|error| error.to_string())?;
+            channel
+                .request_subsystem(true, "sftp")
+                .await
+                .map_err(|error| error.to_string())?;
+            await_success(&mut channel, "启动 SFTP").await?;
+            russh_sftp::client::SftpSession::new(channel.into_stream())
+                .await
+                .map_err(|error| error.to_string())
+        };
+        tokio::select! {
+            _ = cancelled.cancelled() => Err("SSH 会话已断开".into()),
+            result = timeout(REQUEST_TIMEOUT, open) => {
+                Ok((result.map_err(|_| "SFTP 握手超时")??, cancelled, permit))
+            }
+        }
     }
 
     pub fn input(&self, id: &str, bytes: Vec<u8>) -> Result<()> {
@@ -258,6 +366,21 @@ impl Sessions {
             .map_err(|_| "主机指纹确认已失效".into())
     }
 
+    pub fn answer_secret(&self, id: &str, value: Zeroizing<String>) -> Result<()> {
+        if value.is_empty() || value.len() > 16 * 1024 {
+            return Err("凭据长度无效".into());
+        }
+        let pending = self
+            .entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|session| session.secret.clone())
+            .ok_or("连接已关闭")?;
+        let send = pending.lock().unwrap().take().ok_or("当前会话未请求凭据")?;
+        send.send(value).map_err(|_| "认证请求已结束".into())
+    }
+
     pub fn close(&self, id: &str) {
         if let Some(session) = self.entries.lock().unwrap().get(id) {
             session.cancelled.cancel();
@@ -317,12 +440,30 @@ impl From<russh::Error> for SshError {
     }
 }
 
+#[derive(Clone)]
 struct HostVerifier {
     host: String,
     store: Arc<Store>,
     sink: Sink,
     decision: Arc<Mutex<Option<Decision>>>,
+    secret: SecretRequest,
     cancelled: CancellationToken,
+}
+
+impl HostVerifier {
+    async fn request_secret(&self, connection: &Connection) -> Result<Zeroizing<String>> {
+        let (send, receive) = oneshot::channel();
+        *self.secret.lock().unwrap() = Some(send);
+        (self.sink)(Event::SecretRequired {
+            host: self.host.clone(),
+            username: connection.username.clone(),
+            key: connection.auth == AuthKind::Key,
+        })?;
+        tokio::select! {
+            _ = self.cancelled.cancelled() => Err("连接已关闭".into()),
+            value = receive => value.map_err(|_| "认证请求已结束".into()),
+        }
+    }
 }
 
 impl client::Handler for HostVerifier {
@@ -371,47 +512,214 @@ impl client::Handler for HostVerifier {
 
 type SshChannel = russh::Channel<client::Msg>;
 
+#[allow(clippy::too_many_arguments)]
+async fn run_ssh(
+    connection: Connection,
+    secret: Option<Zeroizing<String>>,
+    decision: Arc<Mutex<Option<Decision>>>,
+    secret_request: SecretRequest,
+    files: Arc<FileChannel>,
+    file_slots: Arc<Semaphore>,
+    input: mpsc::Receiver<Vec<u8>>,
+    size: watch::Receiver<Size>,
+    highlight: watch::Receiver<bool>,
+    settings: watch::Receiver<Settings>,
+    store: &Arc<Store>,
+    archive: logging::Archive,
+    sink: &Sink,
+    cancelled: &CancellationToken,
+) -> Result<String> {
+    let initial_size = *size.borrow();
+    let host = HostVerifier {
+        host: connection.host_id(),
+        store: store.clone(),
+        sink: sink.clone(),
+        decision,
+        secret: secret_request,
+        cancelled: cancelled.clone(),
+    };
+    let (handle, channel, _jump) = tokio::select! {
+        _ = cancelled.cancelled() => return Ok("连接已关闭".into()),
+        result = timeout(HANDSHAKE_TIMEOUT, connect(&connection, secret, initial_size, host)) =>
+            result.map_err(|_| "SSH 握手超时".to_string())??,
+    };
+    let handle = Arc::new(handle);
+    let _ = files.set(handle.clone());
+    let ping_handle = handle.clone();
+    let ping_sink = sink.clone();
+    let ping_cancel = cancelled.clone();
+    let ping = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(12));
+        loop {
+            tokio::select! {
+                _ = ping_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    let now = Instant::now();
+                    if matches!(timeout(Duration::from_secs(3), ping_handle.send_ping()).await, Ok(Ok(()))) {
+                        let _ = ping_sink(Event::Rtt { milliseconds: now.elapsed().as_millis() as u64 });
+                    }
+                }
+            }
+        }
+    });
+    let result = interact(
+        channel,
+        input,
+        size,
+        highlight,
+        settings,
+        store,
+        &connection,
+        archive,
+        sink,
+        cancelled,
+    )
+    .await;
+    cancelled.cancel();
+    ping.abort();
+    // Let in-flight SFTP operations remove staged files before disconnecting the transport.
+    let _ = timeout(
+        Duration::from_secs(3),
+        file_slots.acquire_many_owned(FILE_CHANNELS),
+    )
+    .await;
+    let _ = timeout(
+        Duration::from_secs(2),
+        handle.disconnect(
+            Disconnect::ByApplication,
+            "Terminal closed the session",
+            "en",
+        ),
+    )
+    .await;
+    result
+}
+
 async fn connect(
     connection: &Connection,
     secret: Option<Zeroizing<String>>,
     size: Size,
     host: HostVerifier,
-) -> Result<(client::Handle<HostVerifier>, SshChannel)> {
-    let config = client::Config {
+) -> Result<(
+    client::Handle<HostVerifier>,
+    SshChannel,
+    Option<client::Handle<HostVerifier>>,
+)> {
+    let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(25)),
         keepalive_max: 3,
         ..Default::default()
+    });
+    let (mut handle, jump) = if let Some(profile) = &connection.jump_profile {
+        let (jump, password) = host
+            .store
+            .resolve(profile, true)
+            .map_err(|error| format!("读取跳板主机：{error}"))?;
+        if jump.jump_profile.is_some() || jump.host_id() == connection.host_id() {
+            return Err("请选择独立且不同于目标的跳板主机".into());
+        }
+        let jump_host = HostVerifier {
+            host: jump.host_id(),
+            ..host.clone()
+        };
+        let mut proxy = client::connect(
+            config.clone(),
+            (jump.host.as_str(), jump.port),
+            jump_host.clone(),
+        )
+        .await
+        .map_err(|error| format!("跳板 SSH 连接失败：{}", error.0))?;
+        authenticate(&mut proxy, &jump, password, &jump_host)
+            .await
+            .map_err(|error| format!("跳板：{error}"))?;
+        let tunnel = proxy
+            .channel_open_direct_tcpip(
+                connection.host.as_str(),
+                u32::from(connection.port),
+                "127.0.0.1",
+                0,
+            )
+            .await
+            .map_err(|error| format!("跳板转发失败：{error}"))?;
+        let handle = client::connect_stream(config, tunnel.into_stream(), host.clone())
+            .await
+            .map_err(|error| format!("目标 SSH 连接失败：{}", error.0))?;
+        (handle, Some(proxy))
+    } else {
+        let handle = client::connect(
+            config,
+            (connection.host.as_str(), connection.port),
+            host.clone(),
+        )
+        .await
+        .map_err(|error| format!("SSH 连接失败：{}", error.0))?;
+        (handle, None)
     };
-    let mut handle = client::connect(
-        Arc::new(config),
-        (connection.host.as_str(), connection.port),
-        host,
-    )
-    .await
-    .map_err(|e| format!("SSH 连接失败：{}", e.0))?;
+    authenticate(&mut handle, connection, secret, &host).await?;
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("打开 SSH 会话失败：{e}"))?;
+    channel
+        .request_pty(
+            true,
+            "xterm-256color",
+            size.cols,
+            size.rows,
+            0,
+            0,
+            &[(Pty::IUTF8, 1)],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    await_success(&mut channel, "分配 PTY").await?;
+    channel
+        .request_shell(true)
+        .await
+        .map_err(|e| e.to_string())?;
+    // The shell may write its prompt before acknowledging the request.
+    Ok((handle, channel, jump))
+}
+
+async fn authenticate(
+    handle: &mut client::Handle<HostVerifier>,
+    connection: &Connection,
+    secret: Option<Zeroizing<String>>,
+    verifier: &HostVerifier,
+) -> Result<()> {
     let result = match connection.auth {
+        AuthKind::Agent => return authenticate_agent(handle, &connection.username).await,
         AuthKind::Password => {
-            handle
-                .authenticate_password(
-                    &connection.username,
-                    secret.as_ref().map_or("", |s| s.as_str()),
-                )
-                .await
+            let first = match secret.filter(|value| !value.is_empty()) {
+                Some(secret) => secret,
+                None => verifier.request_secret(connection).await?,
+            };
+            let result = handle
+                .authenticate_password(&connection.username, first.as_str())
+                .await;
+            drop(first);
+            match result {
+                Ok(result) if !result.success() => {
+                    (verifier.sink)(Event::Warning {
+                        message: "密码认证失败，请重新输入".into(),
+                    })?;
+                    let second = verifier.request_secret(connection).await?;
+                    handle
+                        .authenticate_password(&connection.username, second.as_str())
+                        .await
+                }
+                result => result,
+            }
         }
         AuthKind::Key => {
-            let path = connection.key_path.clone();
-            let private = tokio::task::spawn_blocking(move || {
-                russh::keys::load_secret_key(
-                    path,
-                    secret
-                        .as_ref()
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.as_str()),
-                )
-            })
-            .await
-            .map_err(|_| "读取私钥任务异常")?
-            .map_err(|e| format!("读取私钥失败，请检查路径和口令：{e}"))?;
+            let path = &connection.key_path;
+            let mut private = load_private_key(path.clone(), secret).await?;
+            if matches!(private, Err(russh::keys::Error::KeyIsEncrypted)) {
+                let passphrase = verifier.request_secret(connection).await?;
+                private = load_private_key(path.clone(), Some(passphrase)).await?;
+            }
+            let private =
+                private.map_err(|error| format!("读取私钥失败，请检查路径和口令：{error}"))?;
             let hash = if private.algorithm().is_rsa() {
                 Some(
                     handle
@@ -436,29 +744,78 @@ async fn connect(
     if !result.success() {
         return Err("SSH 认证被服务器拒绝，请检查用户名和凭据".into());
     }
-    let mut channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("打开 SSH 会话失败：{e}"))?;
-    channel
-        .request_pty(
-            true,
-            "xterm-256color",
-            size.cols,
-            size.rows,
-            0,
-            0,
-            &[(Pty::IUTF8, 1)],
+    Ok(())
+}
+
+async fn load_private_key(
+    path: String,
+    secret: Option<Zeroizing<String>>,
+) -> Result<std::result::Result<russh::keys::PrivateKey, russh::keys::Error>> {
+    tokio::task::spawn_blocking(move || {
+        russh::keys::load_secret_key(
+            path,
+            secret
+                .as_ref()
+                .filter(|value| !value.is_empty())
+                .map(|value| value.as_str()),
         )
+    })
+    .await
+    .map_err(|_| "读取私钥任务异常".into())
+}
+
+async fn authenticate_agent(handle: &mut client::Handle<HostVerifier>, user: &str) -> Result<()> {
+    use russh::keys::agent::client::AgentClient;
+    #[cfg(unix)]
+    let agent = AgentClient::connect_env().await;
+    #[cfg(windows)]
+    let agent = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await;
+    let mut agent = agent.map_err(|error| format!("无法连接 SSH Agent：{error}"))?;
+    authenticate_agent_stream(handle, user, &mut agent).await
+}
+
+async fn authenticate_agent_stream<S>(
+    handle: &mut client::Handle<HostVerifier>,
+    user: &str,
+    agent: &mut russh::keys::agent::client::AgentClient<S>,
+) -> Result<()>
+where
+    S: russh::keys::agent::client::AgentStream + Send + Unpin,
+{
+    use russh::keys::agent::AgentIdentity;
+    if let Some(binding) = handle.agent_session_binding() {
+        let _ = agent.bind_session(binding, false).await;
+    }
+    let identities = agent
+        .request_identities()
         .await
-        .map_err(|e| e.to_string())?;
-    await_success(&mut channel, "分配 PTY").await?;
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|e| e.to_string())?;
-    // The shell may write its prompt before acknowledging the request.
-    Ok((handle, channel))
+        .map_err(|error| error.to_string())?;
+    for identity in identities {
+        let AgentIdentity::PublicKey { key, .. } = identity else {
+            continue;
+        };
+        let hash = if key.algorithm().is_rsa() {
+            let Some(hash) = handle
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|error| error.to_string())?
+                .flatten()
+            else {
+                continue;
+            };
+            Some(hash)
+        } else {
+            None
+        };
+        if handle
+            .authenticate_publickey_with(user, key, hash, agent)
+            .await
+            .is_ok_and(|result| result.success())
+        {
+            return Ok(());
+        }
+    }
+    Err("服务器未接受 SSH Agent 提供的公钥".into())
 }
 
 async fn await_success(channel: &mut SshChannel, action: &str) -> Result<()> {
@@ -477,7 +834,7 @@ async fn await_success(channel: &mut SshChannel, action: &str) -> Result<()> {
     .map_err(|_| format!("{action}超时"))?
 }
 
-fn current_rules(
+pub(crate) fn current_rules(
     settings: &watch::Receiver<Settings>,
     highlight: &watch::Receiver<bool>,
 ) -> Vec<ansi::CompiledRule> {
@@ -489,7 +846,7 @@ fn current_rules(
     }
 }
 
-fn emit_bytes(sink: &Sink, bytes: Vec<u8>) -> Result<()> {
+pub(crate) fn emit_bytes(sink: &Sink, bytes: Vec<u8>) -> Result<()> {
     if !bytes.is_empty() {
         sink(Event::Output { bytes })?;
     }
@@ -505,6 +862,7 @@ async fn interact(
     mut settings: watch::Receiver<Settings>,
     store: &Store,
     connection: &Connection,
+    archive: logging::Archive,
     sink: &Sink,
     cancelled: &CancellationToken,
 ) -> Result<String> {
@@ -537,7 +895,7 @@ async fn interact(
     let mut log = config
         .logs
         .enabled
-        .then(|| logging::spawn(store.log_dir(&config), connection, config.logs));
+        .then(|| logging::spawn(store.log_dir(&config), connection, config.logs, archive));
     let mut highlighter = Highlighter::new(current_rules(&settings, &highlight));
     let mut utf8 = Utf8Chunks::default();
     let mut deadline = None;
@@ -589,7 +947,10 @@ async fn interact(
                         emit_bytes(sink, highlighter.push(&bytes))?;
                         deadline.get_or_insert_with(|| Instant::now() + DISPLAY_DELAY);
                     }
-                    Some(ChannelMsg::ExitStatus { exit_status }) => exit = format!("远程会话已退出（{exit_status}）"),
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        sink(Event::Exit { code: exit_status })?;
+                        exit = format!("远程会话已退出（{exit_status}）");
+                    },
                     Some(ChannelMsg::ExitSignal { signal_name, .. }) => exit = format!("远程会话被信号终止（{signal_name:?}）"),
                     Some(ChannelMsg::Close) | None => break Ok(exit),
                     _ => (),
@@ -651,6 +1012,29 @@ mod tests {
     struct Server {
         key: PublicKey,
         tx: mpsc::UnboundedSender<ServerEvent>,
+        channels: HashMap<ChannelId, Channel<Msg>>,
+        tunnel: Option<std::net::SocketAddr>,
+        files: Option<std::path::PathBuf>,
+        streaming: std::collections::HashSet<ChannelId>,
+    }
+
+    #[cfg(windows)]
+    fn sftp_server() -> std::io::Result<std::path::PathBuf> {
+        use std::path::PathBuf;
+        let native = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32/OpenSSH/sftp-server.exe"));
+        let git = std::env::var_os("ProgramFiles")
+            .map(|root| PathBuf::from(root).join("Git/usr/lib/ssh/sftp-server.exe"));
+        native
+            .into_iter()
+            .chain(git)
+            .find(|path| path.is_file())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "OpenSSH sftp-server.exe is required for the Windows loopback test",
+                )
+            })
     }
 
     impl server::Handler for Server {
@@ -684,12 +1068,84 @@ mod tests {
 
         async fn channel_open_session(
             &mut self,
-            _: Channel<Msg>,
+            channel: Channel<Msg>,
             reply: ChannelOpenHandle,
             _: &mut Session,
         ) -> std::result::Result<(), Self::Error> {
+            if self.files.is_some() {
+                self.channels.insert(channel.id(), channel);
+            }
             reply.accept().await;
             Ok(())
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: Channel<Msg>,
+            host: &str,
+            port: u32,
+            _: &str,
+            _: u32,
+            reply: ChannelOpenHandle,
+            _: &mut Session,
+        ) -> std::result::Result<(), Self::Error> {
+            if let Some(address) = self
+                .tunnel
+                .filter(|address| host == "127.0.0.1" && port == u32::from(address.port()))
+            {
+                let mut socket = tokio::net::TcpStream::connect(address).await?;
+                self.streaming.insert(channel.id());
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut socket)
+                        .await;
+                });
+            }
+            Ok(())
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            id: ChannelId,
+            name: &str,
+            session: &mut Session,
+        ) -> std::result::Result<(), Self::Error> {
+            if let ("sftp", Some(root), Some(channel)) =
+                (name, &self.files, self.channels.remove(&id))
+            {
+                // A real OpenSSH SFTP service, started with only fixture paths.
+                #[cfg(windows)]
+                let mut command = {
+                    let mut command = tokio::process::Command::new(sftp_server()?);
+                    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                    command
+                };
+                #[cfg(not(windows))]
+                let mut command = {
+                    let mut command = tokio::process::Command::new("/usr/libexec/sftp-server");
+                    command.env_clear();
+                    command
+                };
+                let mut child = command
+                    .current_dir(root)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()?;
+                let mut stdio =
+                    tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
+                self.streaming.insert(id);
+                session.channel_success(id)?;
+                tokio::spawn(async move {
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut stdio).await;
+                    let _ = child.kill().await;
+                });
+                Ok(())
+            } else {
+                session.channel_failure(id)
+            }
         }
 
         async fn pty_request(
@@ -743,7 +1199,11 @@ mod tests {
             bytes: &[u8],
             session: &mut Session,
         ) -> std::result::Result<(), Self::Error> {
-            session.data(channel, bytes.to_vec())
+            if self.streaming.contains(&channel) {
+                Ok(())
+            } else {
+                session.data(channel, bytes.to_vec())
+            }
         }
 
         async fn channel_close(
@@ -760,6 +1220,8 @@ mod tests {
         listener: TcpListener,
         key: PublicKey,
         host_key: PrivateKey,
+        tunnel: Option<std::net::SocketAddr>,
+        files: Option<std::path::PathBuf>,
     ) -> (
         tokio::task::JoinHandle<()>,
         mpsc::UnboundedReceiver<ServerEvent>,
@@ -777,6 +1239,10 @@ mod tests {
                 let server = Server {
                     key: key.clone(),
                     tx: tx.clone(),
+                    tunnel,
+                    files: files.clone(),
+                    channels: HashMap::new(),
+                    streaming: Default::default(),
                 };
                 tokio::spawn(async move {
                     if let Ok(session) = server::run_stream(config, socket, server).await {
@@ -800,7 +1266,7 @@ mod tests {
             .start(
                 id.into(),
                 connection,
-                Some(Zeroizing::new(secret.into())),
+                (!secret.is_empty()).then(|| Zeroizing::new(secret.into())),
                 Size { cols: 80, rows: 24 },
                 true,
                 store.clone(),
@@ -847,8 +1313,14 @@ mod tests {
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (server, mut server_events) =
-            run_fixture(listener, client_key.public_key().clone(), host_key).await;
+        let (server, mut server_events) = run_fixture(
+            listener,
+            client_key.public_key().clone(),
+            host_key,
+            None,
+            None,
+        )
+        .await;
         let mut connection = Connection {
             name: "fixture".into(),
             host: address.ip().to_string(),
@@ -856,6 +1328,7 @@ mod tests {
             username: "fixture".into(),
             auth: AuthKind::Password,
             key_path: String::new(),
+            jump_profile: None,
         };
         let mut declined = start_fixture(
             &sessions,
@@ -876,13 +1349,7 @@ mod tests {
         assert!(server_events.try_recv().is_err());
         assert!(store.host_fingerprint(&connection.host_id()).is_none());
 
-        let mut password = start_fixture(
-            &sessions,
-            &store,
-            "password",
-            connection.clone(),
-            "password-fixture",
-        );
+        let mut password = start_fixture(&sessions, &store, "password", connection.clone(), "");
         let Event::HostKey {
             fingerprint: presented,
             ..
@@ -892,6 +1359,13 @@ mod tests {
         };
         assert_eq!(presented, fingerprint);
         sessions.answer("password", &fingerprint, true).unwrap();
+        assert!(matches!(
+            next(&mut password).await,
+            Event::SecretRequired { key: false, .. }
+        ));
+        sessions
+            .answer_secret("password", Zeroizing::new("password-fixture".into()))
+            .unwrap();
         assert_eq!(next(&mut server_events).await, ServerEvent::Password);
         assert_eq!(next(&mut server_events).await, ServerEvent::Pty(80, 24));
         assert_eq!(next(&mut server_events).await, ServerEvent::Shell);
@@ -949,6 +1423,8 @@ mod tests {
             replacement,
             client_key.public_key().clone(),
             PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
+            None,
+            None,
         )
         .await;
         let mut changed = start_fixture(&sessions, &store, "changed", connection, "key-fixture");
@@ -973,5 +1449,305 @@ mod tests {
             logs.iter()
                 .all(|log| log.contains("ERROR shell") && !log.contains('\x1b'))
         );
+    }
+    #[tokio::test]
+    #[cfg(any(target_os = "macos", windows))]
+    async fn loopback_jump_independent_host_pins_and_sftp_channel_operations() {
+        use crate::{
+            model::Profile,
+            sftp::{Request, Response, download, execute, upload},
+            store::SecretEdit,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        let store =
+            Arc::new(Store::open(root.path().join("data"), Box::new(PlatformProtector)).unwrap());
+        let sessions = Arc::new(Sessions::new(store.settings()));
+        let client = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let key = || PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target_listener.local_addr().unwrap();
+        let jump_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jump_address = jump_listener.local_addr().unwrap();
+        let (server, _target_events) = run_fixture(
+            target_listener,
+            client.public_key().clone(),
+            key(),
+            None,
+            Some(remote.clone()),
+        )
+        .await;
+        let (proxy, _proxy_events) = run_fixture(
+            jump_listener,
+            client.public_key().clone(),
+            key(),
+            Some(target_address),
+            None,
+        )
+        .await;
+        let jump = Connection {
+            name: "jump".into(),
+            host: "127.0.0.1".into(),
+            port: jump_address.port(),
+            username: "fixture".into(),
+            auth: AuthKind::Password,
+            key_path: String::new(),
+            jump_profile: None,
+        };
+        let target = Connection {
+            name: "target".into(),
+            port: target_address.port(),
+            jump_profile: Some("jump-fixture".into()),
+            ..jump.clone()
+        };
+        store
+            .save_profile(
+                Profile {
+                    id: "jump-fixture".into(),
+                    group: String::new(),
+                    connection: jump.clone(),
+                },
+                SecretEdit::Replace {
+                    value: "password-fixture".into(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut events = start_fixture(
+            &sessions,
+            &store,
+            "proxy-sftp",
+            target.clone(),
+            "password-fixture",
+        );
+        for address in [jump.host_id(), target.host_id()] {
+            let Event::HostKey {
+                host, fingerprint, ..
+            } = next(&mut events).await
+            else {
+                panic!("expected independent pin")
+            };
+            assert_eq!(host, address);
+            sessions.answer("proxy-sftp", &fingerprint, true).unwrap();
+        }
+        assert!(output_until(&mut events, "ssh$ ").await.contains("shell"));
+        assert_ne!(
+            store.host_fingerprint(&target.host_id()),
+            store.host_fingerprint(&jump.host_id())
+        );
+        let (sftp, cancelled, lease) = sessions.file_channel("proxy-sftp").await.unwrap();
+        let call = |request| execute(&sftp, request, &cancelled);
+        let Response::Listing { path, entries } =
+            call(Request::List { path: ".".into() }).await.unwrap()
+        else {
+            panic!("no listing")
+        };
+        assert!(path.starts_with('/'), "{path:?}");
+        assert!(entries.is_empty());
+        let directory = format!("{path}/fixture");
+        call(Request::Mkdir {
+            path: directory.clone(),
+        })
+        .await
+        .unwrap();
+        let file = format!("{directory}/settings.conf");
+        let bytes = b"enabled=true\n".to_vec();
+        upload(
+            &sftp,
+            &file,
+            &mut bytes.as_slice(),
+            bytes.len() as u64,
+            None,
+            &cancelled,
+        )
+        .await
+        .unwrap();
+        let local_directory = remote.join("fixture");
+        let local_file = local_directory.join("settings.conf");
+        assert_eq!(std::fs::read(&local_file).unwrap(), bytes);
+        assert!(
+            upload(&sftp, &file, &mut &[0][..], 1, None, &cancelled)
+                .await
+                .is_err()
+        );
+        let mut fetched = Vec::new();
+        download(&sftp, file.clone(), &mut fetched, None, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(fetched, bytes);
+        let interrupted = format!("{directory}/interrupted");
+        assert!(
+            upload(&sftp, &interrupted, &mut &[0][..], 2, None, &cancelled)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&local_directory).unwrap().count(), 1);
+        assert!(
+            call(Request::Save {
+                path: file.clone(),
+                text: "conflict".into(),
+                original: "stale data".into()
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&local_file).unwrap(), bytes);
+        #[cfg(unix)]
+        let expected_text = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&local_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+            call(Request::Save {
+                path: file.clone(),
+                text: "enabled=false\n".into(),
+                original: "enabled=true\n".into(),
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                std::fs::metadata(&local_file).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            "enabled=false\n"
+        };
+        #[cfg(windows)]
+        let expected_text = "enabled=true\n";
+        match call(Request::Preview { path: file.clone() }).await.unwrap() {
+            Response::Text { text } => assert_eq!(text, expected_text),
+            _ => panic!("no preview"),
+        }
+        use tokio::io::AsyncReadExt;
+        let wide = format!("{directory}/stream.bin");
+        let length = 65 * 1024 * 1024;
+        let mut source = tokio::io::repeat(0x79).take(length);
+        upload(&sftp, &wide, &mut source, length, None, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(local_directory.join("stream.bin"))
+                .unwrap()
+                .len(),
+            length
+        );
+        let mut destination = tokio::fs::File::create(root.path().join("received"))
+            .await
+            .unwrap();
+        download(&sftp, wide.clone(), &mut destination, None, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(destination.metadata().await.unwrap().len(), length);
+        call(Request::Delete {
+            path: wide,
+            directory: false,
+        })
+        .await
+        .unwrap();
+        call(Request::Delete {
+            path: file,
+            directory: false,
+        })
+        .await
+        .unwrap();
+        call(Request::Delete {
+            path: directory,
+            directory: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_dir(&remote).unwrap().count(), 0);
+        sftp.close().await.unwrap();
+        drop(lease);
+        let (channel, cancelled, lease) = sessions.file_channel("proxy-sftp").await.unwrap();
+        let (mut input, mut pending) = tokio::io::duplex(4096);
+        let incomplete = format!("{path}/disconnected.bin");
+        let transfer = tokio::spawn(async move {
+            let result = upload(
+                &channel,
+                &incomplete,
+                &mut pending,
+                64 * 1024,
+                None,
+                &cancelled,
+            )
+            .await;
+            let _ = channel.close().await;
+            drop(lease);
+            result
+        });
+        use tokio::io::AsyncWriteExt;
+        input.write_all(&[0x79; 1024]).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if std::fs::read_dir(&remote)
+                    .unwrap()
+                    .any(|entry| entry.unwrap().metadata().unwrap().len() == 1024)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        sessions.close("proxy-sftp");
+        assert!(transfer.await.unwrap().is_err());
+        sessions.shutdown().await;
+        assert!(sessions.file_channel("proxy-sftp").await.is_err());
+        assert_eq!(std::fs::read_dir(&remote).unwrap().count(), 0);
+        proxy.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn isolated_agent_signs_live_ssh_authentication() {
+        use futures::stream;
+        use russh::keys::agent::{client::AgentClient, server as agent_server};
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(root.path().join("data"), Box::new(PlatformProtector)).unwrap());
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let server_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let name = format!("[{}]:{}", address.ip(), address.port());
+        store
+            .trust_host(
+                &name,
+                &server_key
+                    .public_key()
+                    .fingerprint(HashAlg::Sha256)
+                    .to_string(),
+            )
+            .unwrap();
+        let (server, mut events) =
+            run_fixture(listener, key.public_key().clone(), server_key, None, None).await;
+        let (client, service) = tokio::io::duplex(32 * 1024);
+        let agent_task = tokio::spawn(agent_server::serve(stream::iter([Ok(service)]), ()));
+        let mut agent = AgentClient::connect(client);
+        agent.add_identity(&key, &[]).await.unwrap();
+        let mut handle = client::connect(
+            Arc::new(client::Config::default()),
+            address,
+            HostVerifier {
+                host: name,
+                store,
+                sink: Arc::new(|_| Ok(())),
+                decision: Default::default(),
+                secret: Default::default(),
+                cancelled: CancellationToken::new(),
+            },
+        )
+        .await
+        .unwrap();
+        authenticate_agent_stream(&mut handle, "fixture", &mut agent)
+            .await
+            .unwrap();
+        assert_eq!(next(&mut events).await, ServerEvent::Key);
+        handle
+            .disconnect(Disconnect::ByApplication, "fixture complete", "en")
+            .await
+            .unwrap();
+        agent_task.abort();
+        server.abort();
     }
 }

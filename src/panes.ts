@@ -1,13 +1,21 @@
-import type { Bridge } from './bridge';
-import type { HostKey, Size, SshEvent, Target } from './types';
+import type { Bridge, FileRequest, TransferProgress } from './bridge';
+import type { HostKey, SecretRequest, Size, SshEvent, Target } from './types';
 
 type PaneStatus = 'empty' | 'connecting' | 'connected' | 'closed' | 'error';
 interface PaneSnapshot {
   status: PaneStatus;
   target?: Target;
   hostKey?: HostKey;
+  secretRequest?: SecretRequest;
   message?: string;
   highlight: boolean;
+  size?: Size;
+  cwd?: string;
+  rtt?: number;
+  exit?: number;
+  unreadAlert?: boolean;
+  alerts?: { errors: number; warnings: number };
+  filter?: boolean;
 }
 
 const utf8 = new TextEncoder();
@@ -21,9 +29,11 @@ export class Pane {
   readonly id = newId();
   private state: PaneSnapshot = { status: 'empty', highlight: true };
   private readonly subscribers = new Set<() => void>();
+  private transcript?: () => string;
   private writer?: (bytes: Uint8Array | string, reset?: boolean) => void;
   private output: (Uint8Array | string)[] = [];
   private attempt?: string;
+  private archive?: string;
   private size: Size = { cols: 80, rows: 24 };
   private connecting?: Promise<void>;
   private inputQueue: Promise<void> = Promise.resolve();
@@ -54,13 +64,19 @@ export class Pane {
     else this.output.push(bytes);
   }
 
+  restore(target: Target) {
+    this.update({ target, status: 'closed', message: '按 Enter 重新连接' });
+  }
+
   start(target: Target) {
     this.disconnect();
+    this.forgetArchive();
     const id = newId();
     this.attempt = id;
+    this.archive = id;
     this.output = [];
     this.writer?.('', true);
-    this.update({ target, status: 'connecting', hostKey: undefined, message: undefined });
+    this.update({ target, status: 'connecting', hostKey: undefined, secretRequest: undefined, message: undefined, cwd: undefined, rtt: undefined, exit: undefined, unreadAlert: false, alerts: undefined, filter: false });
     const startSize = { ...this.size };
     const pending = this.bridge.connect(id, target, startSize, this.state.highlight, event => this.receive(id, event));
     this.connecting = pending;
@@ -78,14 +94,62 @@ export class Pane {
     if (this.attempt !== id) return;
     switch (event.type) {
       case 'output': this.print(Uint8Array.from(event.bytes)); break;
-      case 'connected': this.update({ status: 'connected', message: undefined, hostKey: undefined }); break;
-      case 'hostKey': this.update({ hostKey: event }); break;
+      case 'connected': this.update({ status: 'connected', message: undefined, hostKey: undefined, secretRequest: undefined }); break;
+      case 'hostKey': this.update({ hostKey: event, secretRequest: undefined }); break;
+      case 'secretRequired': this.update({ secretRequest: event, hostKey: undefined }); break;
+      case 'rtt': this.update({ rtt: event.milliseconds }); break;
+      case 'exit': this.update({ exit: event.code }); break;
       case 'warning': this.warn(event.message); break;
       case 'closed':
         this.attempt = undefined;
-        this.update({ status: event.error ? 'error' : 'closed', message: event.message, hostKey: undefined });
+        this.update({ status: event.error ? 'error' : 'closed', message: event.message, hostKey: undefined, secretRequest: undefined });
         break;
     }
+  }
+
+  recordAlerts(errors: number, warnings: number) {
+    if (this.state.alerts?.errors !== errors || this.state.alerts?.warnings !== warnings) this.update({ alerts: { errors, warnings } });
+  }
+
+  setFilter(filter: boolean) {
+    if (Boolean(this.state.filter) !== filter) this.update({ filter });
+  }
+
+  markUnread(unreadAlert: boolean) {
+    if (Boolean(this.state.unreadAlert) !== unreadAlert) this.update({ unreadAlert });
+  }
+
+  readTranscript(reader: () => string) {
+    this.transcript = reader;
+    return () => { if (this.transcript === reader) this.transcript = undefined; };
+  }
+
+  log() {
+    return this.transcript?.() ?? '';
+  }
+
+  archiveId() {
+    return this.archive;
+  }
+
+  private forgetArchive() {
+    const archive = this.archive;
+    this.archive = undefined;
+    if (archive) void this.bridge.archiveForget(archive).catch(() => undefined);
+  }
+
+  workingDirectory(cwd: string) {
+    if (this.state.cwd !== cwd) this.update({ cwd });
+  }
+
+  files(request: FileRequest, progress?: (event: TransferProgress) => void) {
+    const id = this.attempt;
+    if (!id || this.state.status !== 'connected' || this.state.target?.local) return Promise.reject(new Error('当前没有可用的 SSH 连接'));
+    return this.bridge.files(id, request, progress);
+  }
+
+  fileSession() {
+    return this.state.status === 'connected' && !this.state.target?.local ? this.attempt : undefined;
   }
 
   warn(message: string) {
@@ -102,6 +166,21 @@ export class Pane {
     } catch (error) {
       if (this.attempt === id) this.warn(String(error));
     }
+  }
+
+  async submitSecret(value: string) {
+    const id = this.attempt;
+    const request = this.state.secretRequest;
+    if (!id || !request) return;
+    try {
+      await this.bridge.answerSecret(id, value);
+      if (this.attempt === id && this.state.secretRequest === request) this.update({ secretRequest: undefined, message: undefined });
+    } catch (error) { if (this.attempt === id) this.warn(String(error)); }
+  }
+
+  cancelSecret() {
+    this.disconnect();
+    this.update({ status: 'closed', secretRequest: undefined, message: '认证已取消' });
   }
 
   write(text: string, binary = false) {
@@ -125,6 +204,7 @@ export class Pane {
   resize(size: Size) {
     if (size.cols === this.size.cols && size.rows === this.size.rows) return;
     this.size = size;
+    this.update({ size });
     if (this.attempt && !this.connecting) {
       const id = this.attempt;
       void this.bridge.resize(id, size).catch(error => { if (this.attempt === id) this.warn(String(error)); });
@@ -150,32 +230,34 @@ export class Pane {
 
   clear() {
     this.disconnect();
+    this.forgetArchive();
     this.output = [];
     this.writer?.('', true);
-    this.update({ status: 'empty', target: undefined, hostKey: undefined, message: undefined });
+    this.update({ status: 'empty', target: undefined, hostKey: undefined, secretRequest: undefined, message: undefined });
   }
 }
 
-export type Layout = 1 | 2 | 3 | 4;
+export type Layout = 1 | 2 | 3 | 4 | 5;
 export interface Tab {
   id: string;
   title: string;
-  panes: [Pane, Pane, Pane, Pane];
+  panes: Pane[];
   layout: Layout;
   active: number;
   horizontal: number;
   vertical: number;
   broadcast: boolean;
+  zoom?: boolean;
 }
 
 export function makeTab(bridge: Bridge, title: string): Tab {
   return {
-    id: newId(), title, panes: [new Pane(bridge), new Pane(bridge), new Pane(bridge), new Pane(bridge)],
+    id: newId(), title, panes: [new Pane(bridge)],
     layout: 1, active: 0, horizontal: 50, vertical: 50, broadcast: false,
   };
 }
 
-export function paneCount(layout: Layout) { return layout === 4 ? 4 : Math.min(layout, 2); }
+export function paneCount(layout: Layout) { return layout === 5 ? 3 : layout === 4 ? 4 : Math.min(layout, 2); }
 
 export function fuzzy(text: string, query: string) {
   let offset = 0;

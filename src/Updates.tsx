@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { Bridge } from './bridge';
 import { Icon, IconButton } from './icons';
 import type { UpdateSnapshot } from './types';
@@ -19,7 +20,7 @@ function formatBytes(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function Updates({ bridge, initial }: { bridge: Bridge; initial: UpdateSnapshot }) {
+export function Updates({ bridge, initial, request }: { bridge: Bridge; initial: UpdateSnapshot; request: number }) {
   const [state, setState] = useState(initial);
   const [surface, setSurface] = useState<'card' | 'details' | null>(null);
   const [manual, setManual] = useState(false);
@@ -119,6 +120,12 @@ export function Updates({ bridge, initial }: { bridge: Bridge; initial: UpdateSn
     setSurface(value => value ?? 'card');
   }, [state.phase, version, manual, reminder]);
 
+  useEffect(() => {
+    if (!request) return;
+    void bridge.updateSnapshot().then(setState).catch(reason => setUiError(String(reason)));
+    setSurface('details');
+  }, [bridge, request]);
+
   const hide = (dismiss: boolean, later = false) => {
     if (later) setManual(false);
     setSurface(null);
@@ -143,7 +150,7 @@ export function Updates({ bridge, initial }: { bridge: Bridge; initial: UpdateSn
     <button className="version-button" aria-label={`版本 v${state.current} 与更新`} onClick={() => { setSurface('details'); setUiError(''); }}>
       <Icon name="update" size={14}/> <span>v{state.current}</span>{badge && <span className="update-dot" aria-label="有可用更新"/>}
     </button>
-    {surface && <aside className={`update-surface ${details ? 'update-details' : ''}`} aria-label={details ? '更新详情' : '更新提醒'}>
+    {surface && createPortal(<aside className={`update-surface ${details ? 'update-details' : ''}`} aria-label={details ? '更新详情' : '更新提醒'}>
       <div className="update-top">
         <span className="update-glyph"><Icon name="update" size={19}/></span>
         <div><h2>{details ? '应用更新' : state.phase === 'downloaded' ? '更新已就绪' : '发现新版本'}</h2>
@@ -169,6 +176,6 @@ export function Updates({ bridge, initial }: { bridge: Bridge; initial: UpdateSn
         {install && <button className="primary" onClick={() => void act('install')}>{state.stage === 'install' ? '重试安装' : '退出并安装'}</button>}
         {details && state.available && !busy && !install && state.stage !== 'download' && <button className={download ? undefined : 'primary'} onClick={() => void act('check')}>{state.stage === 'check' ? '重试检查' : '检查更新'}</button>}
       </div>
-    </aside>}
+    </aside>, document.getElementById('root')!)}
   </>;
 }

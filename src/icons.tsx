@@ -1,6 +1,11 @@
 import type { ReactNode } from 'react';
 
 const shapes: Record<string, ReactNode> = {
+  file: <><path d="M6 3h8l4 4v14H6zM14 3v5h4"/><path d="M9 12h6m-6 4h6"/></>,
+  upload: <path d="M12 15V3m-5 5 5-5 5 5M5 16v4h14v-4"/>,
+  minimize: <path d="M4 12h16"/>,
+  maximize: <rect x="5" y="5" width="14" height="14"/>,
+  pin: <path d="m9 3 6 0-1 6 3 3v2H7v-2l3-3-1-6m3 11v7"/>,
   terminal: <><path d="m4 6 6 6-6 6m9 0h7"/></>,
   sidebar: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></>,
   search: <><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></>,

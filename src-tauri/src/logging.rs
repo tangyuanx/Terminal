@@ -6,10 +6,11 @@ use chrono::Local;
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use tokio::{
     fs::{File, OpenOptions},
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::mpsc,
 };
 
@@ -17,6 +18,7 @@ pub fn spawn(
     directory: PathBuf,
     connection: &Connection,
     settings: LogSettings,
+    archive: Archive,
 ) -> (
     mpsc::Sender<Vec<u8>>,
     tokio::task::JoinHandle<io::Result<()>>,
@@ -35,11 +37,75 @@ pub fn spawn(
             u64::from(settings.rotate_mb) * 1024 * 1024,
             settings.strip_ansi,
             settings.timestamps,
+            archive,
         )
         .await?;
         writer.run(receiver).await
     });
     (sender, task)
+}
+
+#[derive(Clone, Default)]
+pub struct Archive(Arc<Mutex<Vec<PathBuf>>>);
+
+#[derive(serde::Serialize)]
+pub struct ArchivePreview {
+    text: String,
+    bytes: u64,
+    files: usize,
+    truncated: bool,
+}
+
+impl Archive {
+    async fn snapshot(&self) -> io::Result<Vec<(PathBuf, u64)>> {
+        let paths = self.0.lock().unwrap().clone();
+        let mut snapshot = Vec::with_capacity(paths.len());
+        for path in paths {
+            let size = tokio::fs::metadata(&path).await?.len();
+            snapshot.push((path, size));
+        }
+        Ok(snapshot)
+    }
+
+    pub async fn preview(&self) -> io::Result<ArchivePreview> {
+        let files = self.snapshot().await?;
+        let count = files.len();
+        let bytes = files.iter().map(|(_, size)| size).sum::<u64>();
+        let mut remaining = bytes.saturating_sub(32 * 1024);
+        let truncated = remaining != 0;
+        let mut output = Vec::new();
+        for (path, size) in files {
+            if remaining >= size {
+                remaining -= size;
+                continue;
+            }
+            let mut file = File::open(path).await?;
+            file.seek(io::SeekFrom::Start(remaining)).await?;
+            file.take(size - remaining).read_to_end(&mut output).await?;
+            remaining = 0;
+        }
+        Ok(ArchivePreview {
+            text: String::from_utf8_lossy(&output).into_owned(),
+            bytes,
+            files: count,
+            truncated,
+        })
+    }
+
+    pub async fn export(&self, output: &mut File) -> io::Result<()> {
+        let files = self.snapshot().await?;
+        if files.is_empty() {
+            return Err(io::Error::other("当前会话没有落盘日志"));
+        }
+        for (path, length) in files {
+            let file = File::open(path).await?;
+            let copied = tokio::io::copy(&mut file.take(length), output).await?;
+            if copied != length {
+                return Err(io::Error::other("读取期间日志文件被截断"));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn sanitize(value: &str) -> String {
@@ -84,6 +150,7 @@ pub fn sanitize(value: &str) -> String {
 struct LogWriter {
     directory: PathBuf,
     basename: String,
+    archive: Archive,
     next: u32,
     file: File,
     size: u64,
@@ -94,7 +161,12 @@ struct LogWriter {
     utf8: Utf8Chunks,
 }
 
-async fn allocate(directory: &Path, basename: &str, next: &mut u32) -> io::Result<File> {
+async fn allocate(
+    directory: &Path,
+    basename: &str,
+    next: &mut u32,
+    archive: &Archive,
+) -> io::Result<File> {
     loop {
         let suffix = if *next == 0 {
             String::new()
@@ -108,12 +180,14 @@ async fn allocate(directory: &Path, basename: &str, next: &mut u32) -> io::Resul
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
-        match options
-            .open(directory.join(format!("{basename}{suffix}.log")))
-            .await
-        {
+        let path = directory.join(format!("{basename}{suffix}.log"));
+        match options.open(&path).await {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            result => return result,
+            Ok(file) => {
+                archive.0.lock().unwrap().push(path);
+                return Ok(file);
+            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -125,13 +199,15 @@ impl LogWriter {
         limit: u64,
         strip: bool,
         timestamps: bool,
+        archive: Archive,
     ) -> io::Result<Self> {
         tokio::fs::create_dir_all(&directory).await?;
         let mut next = 0;
-        let file = allocate(&directory, &basename, &mut next).await?;
+        let file = allocate(&directory, &basename, &mut next, &archive).await?;
         Ok(Self {
             directory,
             basename,
+            archive,
             next,
             file,
             size: 0,
@@ -188,7 +264,13 @@ impl LogWriter {
 
     async fn roll(&mut self) -> io::Result<()> {
         self.file.flush().await?;
-        self.file = allocate(&self.directory, &self.basename, &mut self.next).await?;
+        self.file = allocate(
+            &self.directory,
+            &self.basename,
+            &mut self.next,
+            &self.archive,
+        )
+        .await?;
         self.size = 0;
         Ok(())
     }
@@ -213,12 +295,26 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let name = sanitize("../蓝/host:*");
         assert_eq!(name, "_蓝_host__");
-        let mut first = LogWriter::new(root.path().into(), name.clone(), 64, true, true)
-            .await
-            .unwrap();
-        let mut second = LogWriter::new(root.path().into(), name.clone(), 64, false, false)
-            .await
-            .unwrap();
+        let mut first = LogWriter::new(
+            root.path().into(),
+            name.clone(),
+            64,
+            true,
+            true,
+            Archive::default(),
+        )
+        .await
+        .unwrap();
+        let mut second = LogWriter::new(
+            root.path().into(),
+            name.clone(),
+            64,
+            false,
+            false,
+            Archive::default(),
+        )
+        .await
+        .unwrap();
         let (tx, rx) = mpsc::channel(8);
         for chunk in [
             b"\x1b[3".as_slice(),
@@ -255,6 +351,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_tracks_exact_rolled_files_and_exports_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = Archive::default();
+        let mut writer = LogWriter::new(
+            root.path().into(),
+            "same".into(),
+            64,
+            false,
+            false,
+            archive.clone(),
+        )
+        .await
+        .unwrap();
+        let _other = LogWriter::new(
+            root.path().into(),
+            "same".into(),
+            64,
+            false,
+            false,
+            Archive::default(),
+        )
+        .await
+        .unwrap();
+        let expected = format!("{}tail", "界".repeat(48));
+        writer.write(expected.as_bytes()).await.unwrap();
+        writer.file.flush().await.unwrap();
+        let preview = archive.preview().await.unwrap();
+        assert_eq!(preview.text, expected);
+        assert_eq!(preview.files, 3);
+        let mut export = crate::download::Download::new(root.path().into()).unwrap();
+        archive.export(&mut export.file).await.unwrap();
+        let path = export.finish("export.log").await.unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[tokio::test]
     async fn directory_error_is_reported_by_async_task() {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("file");
@@ -266,8 +398,14 @@ mod tests {
             username: "fixture".into(),
             auth: crate::model::AuthKind::Password,
             key_path: String::new(),
+            jump_profile: None,
         };
-        let (_sender, task) = spawn(file, &connection, LogSettings::default());
+        let (_sender, task) = spawn(
+            file,
+            &connection,
+            LogSettings::default(),
+            Archive::default(),
+        );
         assert!(task.await.unwrap().is_err());
     }
 }

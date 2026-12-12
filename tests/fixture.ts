@@ -8,13 +8,13 @@ const profiles: Profile[] = [
   { id: 'logs', name: '日志节点', group: '开发与测试', host: 'logs.example', username: 'ops', port: 22, auth: 'key', keyPath: '/fixtures/ops', hasSecret: true },
 ];
 const update: UpdateSnapshot = {
-  phase: 'idle', current: '0.1.0', version: null, notes: '', transferred: 0, total: null, error: null,
+  phase: 'idle', current: '0.2.0', version: null, notes: '', transferred: 0, total: null, error: null,
   stage: null, available: true, information: null, releases: 'https://github.com/tangyuanx/Terminal/releases',
 };
 const initial: Bootstrap = {
   profiles, persistentSecrets: true, update,
   settings: {
-    fontSize: 14,
+    fontSize: 13,
     logs: { enabled: true, stripAnsi: true, timestamps: false, rotateMb: 50, directory: '' },
     highlight: true,
     rules: [
@@ -26,8 +26,9 @@ const initial: Bootstrap = {
   },
 };
 
-export async function fixture(page: Page, options: { hostKey?: boolean; updateFailures?: boolean; unavailable?: boolean } = {}) {
+export async function fixture(page: Page, options: { hostKey?: boolean; updateFailures?: boolean; unavailable?: boolean; shellOutput?: string } = {}) {
   await page.addInitScript(({ initial, options }) => {
+    if (!localStorage.getItem('terminal.theme')) localStorage.setItem('terminal.theme', JSON.stringify('dark'));
     const state = structuredClone(initial);
     if (options.unavailable) {
       state.update.available = false;
@@ -36,7 +37,12 @@ export async function fixture(page: Page, options: { hostKey?: boolean; updateFa
     const callbacks = new Map<number, (event: unknown) => void>();
     let lastCallback = 0;
     const update = state.update;
-    const conversations = new Map<string, { event: number; index: number; accepted: boolean; host: string; name: string; user: string }>();
+    const files = new Map<string, string | null>([
+      ['/home/ops/logs', null], ['/home/ops/deploy', null], ['/home/ops/gateway.conf', '# Gateway configuration\n[server]\nlisten = 8443\nworkers = 4\nlog_level = "info"\n'],
+      ['/home/ops/deploy.sh', '#!/bin/sh\nprintf ready\n'], ['/home/ops/README.md', 'Fixture host for browser verification.\n'],
+    ]);
+    const uploads = new Map<string, { path: string; progress: number; index: number; total: number; chunks: Uint8Array[] }>();
+    const conversations = new Map<string, { event: number; index: number; accepted: boolean; missingPassword?: boolean; host: string; name: string; user: string }>();
     const calls: { cmd: string; params: Record<string, any> }[] = [];
     const fixture = { calls, update, failDownload: options.updateFailures ? 1 : 0, failInstall: options.updateFailures ? 1 : 0 };
     Object.assign(window, { terminalFixture: fixture });
@@ -45,29 +51,47 @@ export async function fixture(page: Page, options: { hostKey?: boolean; updateFa
       if (conversation) callbacks.get(conversation.event)?.({ index: conversation.index++, message });
     };
     const output = (id: string, value: string) => emit(id, { type: 'output', bytes: Array.from(new TextEncoder().encode(value)) });
-    const color = (rgb: string, word: string) => `\x1b[38;2;${rgb}m${word}\x1b[0m`;
+    Object.assign(fixture, { sendOutput(value: string) {
+      const id = Array.from(conversations.keys()).at(-1);
+      if (id) output(id, value);
+    } });
+    const color = (ansi: string, word: string) => `\x1b[${ansi}m${word}\x1b[0m`;
     const shell = (id: string) => {
       const conversation = conversations.get(id);
       if (!conversation) return;
       const { host, user } = conversation;
       const hostname = host.split('.')[0];
-      const prompt = `${color('120;218;176', `${user}@${hostname}`)}:${color('139;174;250', '~')}$ `;
+      const prompt = `${color('32', `${user}@${hostname}`)}:${color('34', '~')}$ `;
       const report = [
         `\x1b[1m${hostname}\x1b[0m   Ubuntu 24.04.2 LTS`,
+        'Last login: Sat Dec 12 12:48:15 2026 from 127.0.0.1',
+        '',
+        prompt + 'systemctl status terminal-gateway --no-pager',
+        '● terminal-gateway.service - Terminal API Gateway',
+        '     Loaded: loaded (/etc/systemd/system/terminal-gateway.service; enabled)',
+        '     Active: active (running) · 8 workers',
         '',
         prompt + 'journalctl -u terminal-gateway -n 8 --no-pager',
-        `09:41:12  ${color('128;214;174', 'INFO ')}  sshd            accepted authentication`,
-        `09:41:12  ${color('141;169;223', 'DEBUG')}  sshd            allocated xterm-256color`,
-        `09:41:14  ${color('128;214;174', 'INFO ')}  gateway         listening on port 8443`,
-        `09:41:18  ${color('237;182;117', 'WARN ')}  healthcheck     upstream latency 240 ms`,
-        `09:41:22  ${color('247;132;137', 'ERROR')}  worker          upstream timed out`,
-        `09:41:24  ${color('128;214;174', 'INFO ')}  worker          connection recovered`,
+        `09:41:12  ${color('32', 'INFO ')}  sshd            accepted authentication`,
+        `09:41:12  ${color('90', 'DEBUG')}  sshd            allocated xterm-256color`,
+        `09:41:14  ${color('32', 'INFO ')}  gateway         listening on port 8443`,
+        `09:41:18  ${color('33', 'WARN ')}  healthcheck     upstream latency 240 ms`,
+        `09:41:22  ${color('31', 'ERROR')}  worker          upstream timed out`,
+        `09:41:24  ${color('32', 'INFO ')}  worker          connection recovered`,
+        `09:41:26  ${color('32', 'INFO ')}  gateway        POST /api/v2/orders  200 OK  42ms`,
+        `09:41:28  ${color('33', 'WARN ')}  ratelimit      queue at 72% capacity`,
+        `09:41:32  ${color('32', 'INFO ')}  upstream       switched to standby`,
+        `09:41:34  ${color('90', 'DEBUG')}  metrics        buffer flushed  active_conns=614`,
+        '',
+        prompt + 'uptime',
+        ' 09:41:35  up 2 days,  3:12,  load average: 0.13, 0.10, 0.09',
         '',
         prompt,
       ].join('\r\n');
       // Channel delivery starts inside the invoke, before the command promise resolves.
       emit(id, { type: 'connected' });
-      output(id, report);
+      emit(id, { type: 'rtt', milliseconds: 18 });
+      output(id, options.shellOutput ?? report);
     };
     const transition = (phase: UpdateSnapshot['phase'], stage: UpdateSnapshot['stage'] = null, error: string | null = null) => {
       Object.assign(update, { phase, stage, error });
@@ -78,13 +102,66 @@ export async function fixture(page: Page, options: { hostKey?: boolean; updateFa
     Object.assign(window, { __TAURI_INTERNALS__: {
       transformCallback: (callback: (event: unknown) => void) => { callbacks.set(++lastCallback, callback); return lastCallback; },
       unregisterCallback: (id: number) => callbacks.delete(id),
-      invoke: async (cmd: string, params: Record<string, any> = {}) => {
+      invoke: async (cmd: string, params: Record<string, any> = {}, invokeOptions?: { headers: Record<string, string> }) => {
         const captured = { ...params };
-        if (cmd === 'ssh_start') captured.events = params.events.id;
+        if (cmd === 'ssh_start' || cmd === 'local_start') captured.events = params.events.id;
+        if (cmd === 'sftp_upload_chunk') {
+          const transfer = invokeOptions?.headers['x-terminal-transfer'] ?? '';
+          const upload = uploads.get(transfer)!;
+          const bytes = params as unknown as Uint8Array;
+          calls.push({ cmd, params: { transfer, bytes: bytes.length } });
+          upload.chunks.push(bytes);
+          callbacks.get(upload.progress)?.({ index: upload.index++, message: {
+            transferred: upload.chunks.reduce((total, chunk) => total + chunk.length, 0), total: upload.total,
+          } });
+          return;
+        }
+        if (cmd === 'sftp_download') captured.progress = params.progress.id;
         calls.push({ cmd, params: captured });
         switch (cmd) {
           case 'initialize': return structuredClone(state);
-          case 'desktop_ready': return;
+          case 'validate_rules': return params.lines.map((line: string) => {
+            const keyword = /ERROR|WARN|INFO|DEBUG/.exec(line);
+            if (!params.enabled || !keyword) return [{ text: line, color: null }];
+            const rule = params.rules.find((item: { enabled: boolean; pattern: string }) => item.enabled && item.pattern.includes(keyword[0]));
+            return [{ text: line.slice(0, keyword.index), color: null }, { text: keyword[0], color: rule?.color ?? null },
+              { text: line.slice(keyword.index + keyword[0].length), color: null }];
+          });
+          case 'desktop_ready': case 'window_action': case 'open_terminal_url': return;
+          case 'local_start':
+            conversations.set(params.id, { event: params.events.id, index: 0, accepted: true, host: 'local', name: 'Shell', user: 'fixture' });
+            shell(params.id);
+            return;
+          case 'archive_preview':
+            return { text: 'upstream timed out\nolder archived line', files: 2, bytes: 37, truncated: false };
+          case 'archive_export': return '/fixtures/Downloads/session.log';
+          case 'archive_forget': return;
+          case 'sftp_upload_start':
+            uploads.set(params.transfer, { path: params.path, progress: params.progress.id, index: 0, total: params.total, chunks: [] });
+            return;
+          case 'sftp_upload_end': {
+            const upload = uploads.get(params.transfer)!;
+            if (params.commit) files.set(upload.path, await new Blob(upload.chunks as Uint8Array<ArrayBuffer>[]).text());
+            uploads.delete(params.transfer);
+            return;
+          }
+          case 'sftp_download': {
+            const data = new TextEncoder().encode(files.get(params.path) ?? '');
+            callbacks.get(params.progress.id)?.({ index: 0, message: { transferred: data.length, total: data.length } });
+            return '/fixtures/Downloads/' + params.path.split('/').at(-1);
+          }
+          case 'sftp_request': {
+            const request = params.request;
+            const path = request.path === '.' ? '/home/ops' : request.path;
+            if (request.kind === 'list') return { kind: 'listing', path, entries: [...files.entries()]
+              .filter(([name]) => name.slice(0, name.lastIndexOf('/')) === path)
+              .map(([name, content]) => ({ name: name.split('/').at(-1), directory: content === null, size: content?.length ?? 0 })) };
+            if (request.kind === 'preview') return { kind: 'text', text: files.get(path) };
+            if (request.kind === 'save') files.set(path, request.text);
+            if (request.kind === 'mkdir') files.set(path, null);
+            if (request.kind === 'delete') files.delete(path);
+            return { kind: 'done' };
+          }
           case 'save_profile': {
             const profile = { ...params.profile };
             const existing = state.profiles.find(item => item.id === (params.source ?? profile.id));
@@ -99,15 +176,21 @@ export async function fixture(page: Page, options: { hostKey?: boolean; updateFa
           case 'ssh_start': {
             const profile = params.connection ?? state.profiles.find(item => item.id === params.savedId);
             const id = params.id;
-            conversations.set(id, { event: params.events.id, index: 0, accepted: false, host: profile.host, name: profile.name, user: profile.username });
+            conversations.set(id, { event: params.events.id, index: 0, accepted: false, missingPassword: profile.auth === 'password' && !profile.hasSecret && !params.secret, host: profile.host, name: profile.name, user: profile.username });
             if (options.hostKey) emit(id, { type: 'hostKey', host: `[${profile.host}]:${profile.port}`, algorithm: 'ssh-ed25519', fingerprint: 'SHA256:fixtureFingerprintForHeadlessTest' });
+            else if (conversations.get(id)?.missingPassword) emit(id, { type: 'secretRequired', host: profile.host, username: profile.username, key: false });
             else shell(id);
             return;
           }
           case 'ssh_answer':
-            if (params.accept) shell(params.id);
+            if (params.accept) {
+              const connected = conversations.get(params.id);
+              if (connected?.missingPassword) emit(params.id, { type: 'secretRequired', host: connected.host, username: connected.user, key: false });
+              else shell(params.id);
+            }
             else emit(params.id, { type: 'closed', message: '主机密钥未获信任', error: true });
             return;
+          case 'ssh_secret': shell(params.id); return;
           case 'ssh_input':
             output(params.id, new TextDecoder().decode(Uint8Array.from(params.bytes)));
             return;
@@ -118,7 +201,7 @@ export async function fixture(page: Page, options: { hostKey?: boolean; updateFa
           case 'update_snapshot': return structuredClone(update);
           case 'update_check':
             Object.assign(update, {
-              version: '0.2.0',
+              version: '0.3.0',
               notes: '• 新增会话标签和四分屏，可独立重连各窗格。\n• 改进 SSH 主机指纹确认与连接状态反馈。\n• 优化 ANSI 高亮和会话日志滚动。',
             });
             return transition('available');
@@ -148,4 +231,6 @@ export async function fixture(page: Page, options: { hostKey?: boolean; updateFa
     } });
   }, { initial, options });
   await page.goto('/');
+  await page.waitForFunction(() => (window as Window & { terminalFixture?: { calls: { cmd: string }[] } })
+    .terminalFixture?.calls.some(call => call.cmd === 'desktop_ready'));
 }

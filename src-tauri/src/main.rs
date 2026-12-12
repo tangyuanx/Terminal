@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ansi;
+mod download;
+mod local;
 mod logging;
 mod model;
+mod sftp;
 mod ssh;
 mod store;
 mod updater;
@@ -28,6 +31,7 @@ struct AppState {
     store: Arc<Store>,
     ssh: Arc<Sessions>,
     updates: Updates,
+    uploads: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<Upload>>>>,
     quit: AtomicBool,
     smoke: Option<PathBuf>,
 }
@@ -38,6 +42,7 @@ struct InitialState {
     profiles: Vec<ProfileSummary>,
     settings: Settings,
     persistent_secrets: bool,
+    hidden_smoke: bool,
     update: Snapshot,
 }
 
@@ -47,6 +52,7 @@ fn initialize(state: State<'_, AppState>) -> InitialState {
         profiles: state.store.profiles(),
         settings: state.store.settings(),
         persistent_secrets: state.store.persistent_secrets(),
+        hidden_smoke: state.smoke.is_some(),
         update: state.updates.snapshot(),
     }
 }
@@ -69,6 +75,15 @@ fn delete_profile(state: State<'_, AppState>, id: String) -> Result<Vec<ProfileS
 }
 
 #[tauri::command]
+fn validate_rules(
+    rules: Vec<model::Rule>,
+    lines: Vec<String>,
+    enabled: bool,
+) -> Result<Vec<Vec<ansi::PreviewSpan>>> {
+    ansi::preview(&rules, &lines, enabled)
+}
+
+#[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<()> {
     state.store.save_settings(settings.clone())?;
     state.ssh.update_settings(settings);
@@ -83,13 +98,16 @@ fn ssh_start(
     saved_id: Option<String>,
     connection: Option<Connection>,
     secret: Option<String>,
+    skip_stored: Option<bool>,
     size: Size,
     highlight: bool,
     events: Channel<Event>,
 ) -> Result<()> {
     let secret = secret.map(Zeroizing::new);
     let (connection, secret) = if let Some(id) = saved_id {
-        let (connection, stored) = state.store.resolve(&id, secret.is_none())?;
+        let (connection, stored) = state
+            .store
+            .resolve(&id, secret.is_none() && !skip_stored.unwrap_or(false))?;
         (connection, secret.or(stored))
     } else {
         (connection.ok_or("缺少连接信息")?, secret)
@@ -106,6 +124,216 @@ fn ssh_start(
                 .send(event)
                 .map_err(|e| format!("终端通信已关闭：{e}"))
         }),
+    )
+}
+
+#[tauri::command]
+async fn sftp_request(
+    state: State<'_, AppState>,
+    id: String,
+    request: sftp::Request,
+) -> Result<sftp::Response> {
+    let (channel, cancelled, _lease) = state.ssh.file_channel(&id).await?;
+    let result = sftp::execute(&channel, request, &cancelled).await;
+    let _ = channel.close().await;
+    result
+}
+
+#[tauri::command]
+async fn sftp_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    progress: Channel<sftp::Progress>,
+) -> Result<PathBuf> {
+    let name = path
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .ok_or("远端文件名无效")?
+        .to_owned();
+    let mut local = download::Download::new(download_directory(&app, &state)?)
+        .map_err(|error| error.to_string())?;
+    let (channel, cancelled, _lease) = state.ssh.file_channel(&id).await?;
+    let result = sftp::download(&channel, path, &mut local.file, Some(&progress), &cancelled).await;
+    let _ = channel.close().await;
+    result?;
+    local.finish(&name).await.map_err(|error| error.to_string())
+}
+
+fn download_directory(app: &AppHandle, state: &AppState) -> Result<PathBuf> {
+    if let Some(root) = &state.smoke {
+        return Ok(root.clone());
+    }
+    app.path().download_dir().map_err(|error| error.to_string())
+}
+
+struct Upload {
+    input: tokio::sync::Mutex<Option<tokio::io::DuplexStream>>,
+    done: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Result<()>>>>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+#[tauri::command]
+async fn sftp_upload_start(
+    state: State<'_, AppState>,
+    id: String,
+    transfer: String,
+    path: String,
+    total: u64,
+    progress: Channel<sftp::Progress>,
+) -> Result<()> {
+    if transfer.len() != 32 || !transfer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("传输 ID 无效".into());
+    }
+    let (channel, session, lease) = state.ssh.file_channel(&id).await?;
+    let (input, mut reader) = tokio::io::duplex(256 * 1024);
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let cancel = session.child_token();
+    let upload = Arc::new(Upload {
+        input: tokio::sync::Mutex::new(Some(input)),
+        done: tokio::sync::Mutex::new(Some(done)),
+        cancel,
+    });
+    let entries = state.uploads.clone();
+    {
+        let mut entries = entries.lock().unwrap();
+        if entries.contains_key(&transfer) || entries.len() >= 64 {
+            return Err("无法打开更多上传队列".into());
+        }
+        entries.insert(transfer.clone(), upload.clone());
+    }
+    tauri::async_runtime::spawn(async move {
+        let result = sftp::upload(
+            &channel,
+            &path,
+            &mut reader,
+            total,
+            Some(&progress),
+            &upload.cancel,
+        )
+        .await;
+        let _ = channel.close().await;
+        drop(lease);
+        let _ = finish.send(result);
+        // A closed renderer may never collect the result.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let mut entries = entries.lock().unwrap();
+        if entries
+            .get(&transfer)
+            .is_some_and(|current| Arc::ptr_eq(current, &upload))
+        {
+            entries.remove(&transfer);
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn sftp_upload_chunk(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("需要二进制上传数据".into());
+    };
+    if bytes.len() > 256 * 1024 {
+        return Err("上传数据块超过上限".into());
+    }
+    let key = request
+        .headers()
+        .get("x-terminal-transfer")
+        .and_then(|value| value.to_str().ok())
+        .ok_or("缺少上传参数")?;
+    let upload = state
+        .uploads
+        .lock()
+        .unwrap()
+        .get(key)
+        .cloned()
+        .ok_or("上传已结束")?;
+    let mut input = upload.input.lock().await;
+    input
+        .as_mut()
+        .ok_or("上传已结束")?
+        .write_all(bytes)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn sftp_upload_end(state: State<'_, AppState>, transfer: String, commit: bool) -> Result<()> {
+    let upload = state
+        .uploads
+        .lock()
+        .unwrap()
+        .remove(&transfer)
+        .ok_or("上传已结束")?;
+    if !commit {
+        upload.cancel.cancel();
+    }
+    upload.input.lock().await.take();
+    let done = upload.done.lock().await.take().ok_or("上传已结束")?;
+    done.await.map_err(|_| "SFTP 上传中断".to_owned())?
+}
+
+#[tauri::command]
+async fn archive_preview(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<logging::ArchivePreview>> {
+    let Some(archive) = state.ssh.archive(&id) else {
+        return Ok(None);
+    };
+    archive
+        .preview()
+        .await
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn archive_export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    title: String,
+) -> Result<PathBuf> {
+    let archive = state.ssh.archive(&id).ok_or("当前会话没有落盘日志")?;
+    let mut output = download::Download::new(download_directory(&app, &state)?)
+        .map_err(|error| error.to_string())?;
+    archive
+        .export(&mut output.file)
+        .await
+        .map_err(|error| error.to_string())?;
+    let name = format!("{}.log", logging::sanitize(&title));
+    output
+        .finish(&name)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn archive_forget(state: State<'_, AppState>, id: String) {
+    state.ssh.forget_archive(&id);
+}
+
+#[tauri::command]
+fn local_start(
+    state: State<'_, AppState>,
+    id: String,
+    shell: local::Shell,
+    size: Size,
+    events: Channel<Event>,
+) -> Result<()> {
+    state.ssh.start_local(
+        id,
+        shell,
+        size,
+        state.store.clone(),
+        Arc::new(move |event| events.send(event).map_err(|error| error.to_string())),
     )
 }
 
@@ -130,6 +358,11 @@ fn ssh_answer(
 ) -> Result<()> {
     state.ssh.answer(&id, &fingerprint, accept)
 }
+#[tauri::command]
+fn ssh_secret(state: State<'_, AppState>, id: String, value: String) -> Result<()> {
+    state.ssh.answer_secret(&id, Zeroizing::new(value))
+}
+
 #[tauri::command]
 fn ssh_close(state: State<'_, AppState>, id: String) {
     state.ssh.close(&id);
@@ -202,6 +435,54 @@ fn clipboard_write(state: State<'_, AppState>, text: String) -> Result<()> {
 }
 
 #[tauri::command]
+fn open_terminal_url(state: State<'_, AppState>, value: String) -> Result<()> {
+    if state.smoke.is_some() {
+        return Err("后台验证模式禁用外部链接".into());
+    }
+    let url = tauri::Url::parse(&value).map_err(|error| error.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("仅支持 HTTP 或 HTTPS 链接".into());
+    }
+    open::that_detached(url.as_str()).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn window_action(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    action: &str,
+) -> Result<()> {
+    if state.smoke.is_some() {
+        return Err("后台验证模式禁用窗口操作".into());
+    }
+    match action {
+        "drag" => window.start_dragging(),
+        "minimize" => window.minimize(),
+        "maximize" if window.is_maximized().map_err(|e| e.to_string())? => window.unmaximize(),
+        "maximize" => window.maximize(),
+        "close" => window.close(),
+        _ => return Err("未知窗口操作".into()),
+    }
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn smoke_binary(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response> {
+    if state.smoke.is_none() {
+        return Err("仅后台验证模式可用".into());
+    }
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) if bytes == &[0, 33, 127, 128, 255] => {
+            Ok(tauri::ipc::Response::new(bytes.clone()))
+        }
+        _ => Err("未收到二进制 IPC 验证数据".into()),
+    }
+}
+
+#[tauri::command]
 fn desktop_ready(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -210,8 +491,9 @@ fn desktop_ready(
     if let Some(root) = &state.smoke {
         if window.is_visible().map_err(|e| e.to_string())?
             || window.is_focused().map_err(|e| e.to_string())?
+            || window.is_decorated().map_err(|e| e.to_string())?
         {
-            return Err("后台验证窗口出现可见或聚焦状态".into());
+            return Err("后台验证窗口可见、聚焦或使用了原生装饰".into());
         }
         std::fs::write(
             root.join("webview-ready"),
@@ -273,6 +555,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 store,
                 ssh,
                 updates: Updates::new(release, &root),
+                uploads: Default::default(),
                 quit: AtomicBool::new(false),
                 smoke: smoke.then(|| root.clone()),
             });
@@ -310,11 +593,22 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             save_profile,
             delete_profile,
             save_settings,
+            validate_rules,
             ssh_start,
+            local_start,
+            sftp_request,
+            sftp_upload_start,
+            sftp_upload_chunk,
+            sftp_upload_end,
+            archive_preview,
+            archive_export,
+            archive_forget,
+            sftp_download,
             ssh_input,
             ssh_resize,
             ssh_highlight,
             ssh_answer,
+            ssh_secret,
             ssh_close,
             update_snapshot,
             update_check,
@@ -325,7 +619,10 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             open_logs,
             clipboard_read,
             clipboard_write,
-            desktop_ready
+            desktop_ready,
+            smoke_binary,
+            open_terminal_url,
+            window_action
         ])
         .build(context)?;
     #[cfg(target_os = "macos")]
