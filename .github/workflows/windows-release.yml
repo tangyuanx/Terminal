@@ -157,14 +157,18 @@ jobs:
           $new = (Get-ChildItem artifacts -Filter '*-setup.exe').FullName
           $oldHash = (Get-FileHash $exe).Hash
           Run-Hidden $new '/S /NS /UPDATE' 120000
-          $built = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/terminal.exe'
+          # Tauri restores its build-tree EXE after embedding the NSIS bundle marker.
+          $payload = Join-Path $root 'payload'
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          Run-Hidden $sevenZip ('e "{0}" "-o{1}" terminal.exe -y' -f $new, $payload) 30000
+          $bundled = Join-Path $payload 'terminal.exe'
           $upgrade = Get-ItemProperty $uninstall
           $installedHash = (Get-FileHash $exe).Hash
-          $builtHash = (Get-FileHash $built).Hash
+          $bundledHash = (Get-FileHash $bundled).Hash
           Write-Host "NSIS registered $($upgrade.DisplayVersion) at $($upgrade.InstallLocation)"
-          Write-Host "SHA256 old=$oldHash installed=$installedHash candidate=$builtHash"
-          if ($upgrade.DisplayVersion -ne '0.2.0' -or $installedHash -ne $builtHash) {
-            throw 'Installed version and binary must match the candidate build.'
+          Write-Host "SHA256 old=$oldHash installed=$installedHash NSIS payload=$bundledHash"
+          if ($upgrade.DisplayVersion -ne '0.2.0' -or $installedHash -ne $bundledHash -or $installedHash -eq $oldHash) {
+            throw 'The upgraded installation must match the new NSIS payload.'
           }
           if ((Get-FileHash $settings).Hash -ne $oldDataHash) { throw 'The installer changed existing user settings.' }
           $newSmoke = Join-Path $root 'new-smoke'
