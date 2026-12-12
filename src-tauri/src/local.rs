@@ -291,15 +291,23 @@ mod windows_tests {
             )
             .await
         });
+        let mut bytes = Vec::new();
         let capture = timeout(Duration::from_secs(25), async {
             assert!(matches!(output.recv().await, Some(Event::Connected)));
+            while let Some(event) = output.recv().await {
+                if let Event::Output { bytes: chunk } = event {
+                    bytes.extend(chunk);
+                    if String::from_utf8_lossy(&bytes).contains("terminal-pty-ready") {
+                        break;
+                    }
+                }
+            }
             size.send(Size {
                 cols: 103,
                 rows: 36,
             })
             .unwrap();
             input.send(input_line.as_bytes().to_vec()).await.unwrap();
-            let mut bytes = Vec::new();
             while let Some(event) = output.recv().await {
                 if let Event::Output { bytes: chunk } = event {
                     bytes.extend(chunk);
@@ -308,7 +316,6 @@ mod windows_tests {
                     }
                 }
             }
-            bytes
         })
         .await;
         cancelled.cancel();
@@ -317,30 +324,34 @@ mod windows_tests {
             .expect("ConPTY cleanup timed out")
             .unwrap()
             .unwrap();
-        let captured = capture.expect("ConPTY output timed out");
+        let captured = String::from_utf8_lossy(&bytes);
         assert!(
-            String::from_utf8_lossy(&captured).contains(marker),
-            "{captured:?}"
+            capture.is_ok() && captured.contains(marker),
+            "ConPTY did not return {marker:?}: {captured:?}"
         );
     }
 
     #[tokio::test]
     async fn native_conpty_powershell_input_output_and_resize() {
         let mut command = shell_command(Shell::Powershell).unwrap();
-        command.arg("-NoProfile");
-        conpty_roundtrip(
-            command,
-            "[Console]::WriteLine(('pty-{0}x{1}' -f [Console]::WindowWidth,[Console]::WindowHeight))\r",
-            "pty-103x36",
-        )
-        .await;
+        command.args([
+            "-NoProfile",
+            "-Command",
+            "$value = Read-Host 'terminal-pty-ready'; Write-Output ('pty-{0}-{1}x{2}' -f $value,[Console]::WindowWidth,[Console]::WindowHeight); $null = Read-Host",
+        ]);
+        conpty_roundtrip(command, "roundtrip\r", "pty-roundtrip-103x36").await;
     }
 
     #[tokio::test]
     #[ignore = "requires a preinstalled WSL distribution"]
     async fn native_conpty_wsl_input_output() {
         let mut command = shell_command(Shell::Wsl).unwrap();
-        command.args(["--exec", "/bin/sh", "-i"]);
+        command.args([
+            "--exec",
+            "/bin/sh",
+            "-c",
+            "PS1='terminal-pty-ready> ' exec /bin/sh -i",
+        ]);
         conpty_roundtrip(
             command,
             "printf '%s%s\\n' wsl- pty-roundtrip\r",
