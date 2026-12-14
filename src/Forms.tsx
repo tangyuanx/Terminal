@@ -1,16 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import type { FormEvent, ReactNode, RefObject } from 'react';
 import type { Bridge, HighlightSpan } from './bridge';
 import { Icon, IconButton } from './icons';
 import { newId } from './panes';
 import { maxFontSize, minFontSize } from './terminalSettings';
 import type { Connection, Profile, Rule, SecretEdit, Settings, UpdateSnapshot } from './types';
 
-export function Dialog({ title, close, children, wide = false }: { title: string; close: () => void; children: ReactNode; wide?: boolean }) {
+export function Dialog({ title, close, children, wide = false, initialFocus }: {
+  title: string; close: () => void; children: ReactNode; wide?: boolean; initialFocus?: RefObject<HTMLElement | null>;
+}) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current;
     dialog?.showModal();
+    initialFocus?.current?.focus();
     return () => { if (dialog?.open) dialog.close(); };
   }, []);
   return <dialog ref={ref} className={wide ? 'dialog wide' : 'dialog'} aria-label={title}
@@ -23,9 +26,66 @@ export function Dialog({ title, close, children, wide = false }: { title: string
 
 const blank: Connection = { name: '', host: '', port: 22, username: '', auth: 'password', keyPath: '' };
 
-export function ConnectionForm({ mode, original, persistent, close, submit, profiles }: {
+function GroupField({ group, change, profiles }: { group: string; change: (value: string) => void; profiles: Profile[] }) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const [filtering, setFiltering] = useState(false);
+  const [active, setActive] = useState(-1);
+  const input = useRef<HTMLInputElement>(null);
+  const names = [...new Set(profiles.map(profile => profile.group.trim()).filter(Boolean))];
+  const options = filtering ? names.filter(name => name.toLowerCase().includes(group.trim().toLowerCase())) : names;
+  const expanded = open && options.length > 0;
+  const close = () => { setOpen(false); setActive(-1); setFiltering(false); };
+  const choose = (name: string) => { change(name); close(); };
+  const optionId = (index: number) => `${id}-option-${index}`;
+  useEffect(() => {
+    if (expanded && active >= 0) document.getElementById(optionId(active))?.scrollIntoView({ block: 'nearest' });
+  }, [active, expanded, id]);
+
+  return <div className="group-field" onBlur={event => {
+    if (!event.currentTarget.contains(event.relatedTarget)) close();
+  }}>
+    <label htmlFor={id}>分组
+      <input ref={input} id={id} role="combobox" aria-autocomplete="list" aria-expanded={expanded}
+        aria-controls={expanded ? `${id}-list` : undefined}
+        aria-activedescendant={expanded && active >= 0 ? optionId(active) : undefined}
+        autoComplete="off" value={group} maxLength={100} placeholder="未分组"
+        onClick={() => setOpen(true)}
+        onChange={event => { change(event.target.value); setActive(-1); setFiltering(true); setOpen(true); }}
+        onKeyDown={event => {
+          if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && options.length) {
+            event.preventDefault();
+            setOpen(true);
+            setActive(current => event.key === 'ArrowDown'
+              ? Math.min(current + 1, options.length - 1)
+              : current < 0 ? options.length - 1 : Math.max(current - 1, 0));
+          } else if (event.key === 'Enter' && expanded && options[active]) {
+            event.preventDefault();
+            choose(options[active]);
+          } else if (event.key === 'Escape' && expanded) {
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+          }
+        }}/>
+    </label>
+    {names.length > 0 && <button type="button" className="group-options icon-button" aria-label="显示已有分组" tabIndex={-1}
+      onPointerDown={event => event.preventDefault()} onClick={() => {
+        input.current?.focus();
+        if (expanded) close();
+        else { setFiltering(false); setOpen(true); }
+      }}><Icon name="down" size={14}/></button>}
+    {expanded && <ul id={`${id}-list`} role="listbox" aria-label="已有分组" className="group-options-list">
+      {options.map((name, index) => <li key={name} id={optionId(index)} role="option" aria-selected={active === index}
+        onPointerDown={event => event.preventDefault()} onClick={() => choose(name)}>{name}</li>)}
+    </ul>}
+  </div>;
+}
+
+export function ConnectionForm({ mode, original, initialGroup, persistent, close, submit, profiles }: {
   mode: 'direct' | 'save' | 'edit' | 'duplicate';
   original?: Profile;
+  initialGroup?: string;
   profiles: Profile[];
   persistent: boolean;
   close: () => void;
@@ -35,11 +95,12 @@ export function ConnectionForm({ mode, original, persistent, close, submit, prof
     ? { name: mode === 'duplicate' ? `${original.name} 副本` : original.name, host: original.host, port: original.port,
       username: original.username, auth: original.auth, keyPath: original.keyPath, jumpProfile: original.jumpProfile }
     : blank);
-  const [group, setGroup] = useState(original?.group ?? '');
+  const [group, setGroup] = useState(original?.group ?? initialGroup ?? '');
   const [secret, setSecret] = useState('');
   const [edit, setEdit] = useState<'keep' | 'clear' | 'replace'>(original?.hasSecret ? 'keep' : 'replace');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const initialFocus = useRef<HTMLInputElement>(null);
   const direct = mode === 'direct';
   const title = { direct: '临时直连', save: '新建会话', edit: '编辑会话', duplicate: '复制会话' }[mode];
   const changed = original && (
@@ -56,16 +117,16 @@ export function ConnectionForm({ mode, original, persistent, close, submit, prof
     if (busy) return;
     setBusy(true);
     setError('');
-    void submit(connection, group, effectiveEdit === 'replace' && secret ? { action: 'replace', value: secret } : { action: effectiveEdit === 'keep' ? 'keep' : 'clear' })
+    void submit(connection, group.trim(), effectiveEdit === 'replace' && secret ? { action: 'replace', value: secret } : { action: effectiveEdit === 'keep' ? 'keep' : 'clear' })
       .catch(reason => setError(String(reason))).finally(() => setBusy(false));
   };
 
-  return <Dialog title={title} close={close}>
+  return <Dialog title={title} close={close} initialFocus={initialFocus}>
     <form className="dialog-body" onSubmit={save}>
       <div className="fields">
-        <label>{direct ? '显示名称（可选）' : '会话名称'}<input value={connection.name} autoFocus={!direct} required={!direct} maxLength={100} placeholder="例如 production" onChange={e => field('name', e.target.value)}/></label>
-        {!direct && <label>分组<input value={group} maxLength={100} placeholder="未分组" onChange={e => setGroup(e.target.value)}/></label>}
-        <label className="host-input">主机<input autoFocus={direct} value={connection.host} required maxLength={253} placeholder="hostname 或 IP" onChange={e => field('host', e.target.value)}/></label>
+        <label>{direct ? '显示名称（可选）' : '会话名称'}<input ref={direct ? undefined : initialFocus} value={connection.name} required={!direct} maxLength={100} placeholder="例如 production" onChange={e => field('name', e.target.value)}/></label>
+        {!direct && <GroupField group={group} change={setGroup} profiles={profiles}/>}
+        <label className="host-input">主机<input ref={direct ? initialFocus : undefined} value={connection.host} required maxLength={253} placeholder="hostname 或 IP" onChange={e => field('host', e.target.value)}/></label>
         <label>端口<input type="number" min="1" max="65535" value={connection.port || ''} required onChange={e => field('port', Number(e.target.value))}/></label>
         <label>用户名<input value={connection.username} required maxLength={256} placeholder="例如 ops" onChange={e => field('username', e.target.value)}/></label>
         <label>认证方式<select value={connection.auth} onChange={e => { field('auth', e.target.value as Connection['auth']); setSecret(''); }}><option value="password">密码</option><option value="key">私钥</option><option value="agent">SSH Agent</option></select></label>

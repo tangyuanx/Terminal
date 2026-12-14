@@ -8,7 +8,7 @@ const profiles: Profile[] = [
   { id: 'logs', name: '日志节点', group: '开发与测试', host: 'logs.example', username: 'ops', port: 22, auth: 'key', keyPath: '/fixtures/ops', hasSecret: true },
 ];
 const update: UpdateSnapshot = {
-  phase: 'idle', current: '0.2.1', version: null, notes: '', transferred: 0, total: null, error: null,
+  phase: 'idle', current: '0.2.2', version: null, notes: '', transferred: 0, total: null, error: null,
   stage: null, available: true, information: null, releases: 'https://github.com/tangyuanx/Terminal/releases',
 };
 const initial: Bootstrap = {
@@ -28,12 +28,16 @@ const initial: Bootstrap = {
 
 export async function fixture(page: Page, options: {
   hostKey?: boolean; updateFailures?: boolean; unavailable?: boolean; shellOutput?: string; holdSettingsSave?: boolean;
+  stalePassword?: string;
 } = {}) {
   await page.addInitScript(({ initial, options }) => {
     if (!localStorage.getItem('terminal.theme')) localStorage.setItem('terminal.theme', JSON.stringify('dark'));
     const state = structuredClone(initial);
     const savedSettings = localStorage.getItem('fixture.settings');
     if (savedSettings) state.settings = JSON.parse(savedSettings);
+    const savedProfiles = localStorage.getItem('fixture.profiles');
+    if (savedProfiles) state.profiles = JSON.parse(savedProfiles);
+    const storeProfiles = () => localStorage.setItem('fixture.profiles', JSON.stringify(state.profiles));
     if (options.unavailable) {
       state.update.available = false;
       state.update.information = '自动更新未启用，缺少签名公钥。可在 GitHub Releases 查看发布。';
@@ -46,18 +50,31 @@ export async function fixture(page: Page, options: {
       ['/home/ops/deploy.sh', '#!/bin/sh\nprintf ready\n'], ['/home/ops/README.md', 'Fixture host for browser verification.\n'],
     ]);
     const uploads = new Map<string, { path: string; progress: number; index: number; total: number; chunks: Uint8Array[] }>();
-    const conversations = new Map<string, { event: number; index: number; accepted: boolean; missingPassword?: boolean; host: string; name: string; user: string }>();
+    const conversations = new Map<string, {
+      event: number; index: number; missingPassword?: boolean; stale?: boolean; discarded?: boolean;
+      offer?: boolean; host: string; name: string; user: string;
+    }>();
     const calls: { cmd: string; params: Record<string, any> }[] = [];
     let releaseSettingsSave = () => {};
     const heldSave = options.holdSettingsSave ? new Promise<void>(resolve => { releaseSettingsSave = resolve; }) : undefined;
     let firstSettingsSave = true;
-    const fixture = { calls, update, releaseSettingsSave, failDownload: options.updateFailures ? 1 : 0, failInstall: options.updateFailures ? 1 : 0 };
+    const fixture = {
+      calls, update, releaseSettingsSave, failDownload: options.updateFailures ? 1 : 0,
+      failInstall: options.updateFailures ? 1 : 0, failMove: false, updatedPassword: false,
+    };
     Object.assign(window, { terminalFixture: fixture });
     const emit = (id: string, message: unknown) => {
       const conversation = conversations.get(id);
       if (conversation) callbacks.get(conversation.event)?.({ index: conversation.index++, message });
     };
     const output = (id: string, value: string) => emit(id, { type: 'output', bytes: Array.from(new TextEncoder().encode(value)) });
+    const authenticate = (id: string) => {
+      const conversation = conversations.get(id);
+      if (conversation?.stale) emit(id, { type: 'warning', message: '密码认证失败，请重新输入' });
+      if (conversation?.stale || conversation?.missingPassword) {
+        emit(id, { type: 'secretRequired', host: conversation.host, username: conversation.user, key: false, request: 1 });
+      } else shell(id);
+    };
     Object.assign(fixture, { sendOutput(value: string) {
       const id = Array.from(conversations.keys()).at(-1);
       if (id) output(id, value);
@@ -112,6 +129,9 @@ export async function fixture(page: Page, options: {
       invoke: async (cmd: string, params: Record<string, any> = {}, invokeOptions?: { headers: Record<string, string> }) => {
         const captured = { ...params };
         if (cmd === 'ssh_start' || cmd === 'local_start') captured.events = params.events.id;
+        if (cmd === 'ssh_start') delete captured.secret;
+        if (cmd === 'ssh_secret') delete captured.value;
+        if (cmd === 'save_profile') captured.secret = { action: params.secret.action };
         if (cmd === 'sftp_upload_chunk') {
           const transfer = invokeOptions?.headers['x-terminal-transfer'] ?? '';
           const upload = uploads.get(transfer)!;
@@ -136,7 +156,7 @@ export async function fixture(page: Page, options: {
           });
           case 'desktop_ready': case 'window_action': case 'open_terminal_url': return;
           case 'local_start':
-            conversations.set(params.id, { event: params.events.id, index: 0, accepted: true, host: 'local', name: 'Shell', user: 'fixture' });
+            conversations.set(params.id, { event: params.events.id, index: 0, host: 'local', name: 'Shell', user: 'fixture' });
             shell(params.id);
             return;
           case 'archive_preview':
@@ -174,11 +194,22 @@ export async function fixture(page: Page, options: {
             const existing = state.profiles.find(item => item.id === (params.source ?? profile.id));
             profile.hasSecret = params.secret.action === 'replace' || params.secret.action === 'keep' && Boolean(existing?.hasSecret);
             state.profiles = [...state.profiles.filter(item => item.id !== profile.id), profile];
+            storeProfiles();
             return structuredClone(state.profiles);
           }
           case 'delete_profile':
             state.profiles = state.profiles.filter(item => item.id !== params.id);
+            storeProfiles();
             return structuredClone(state.profiles);
+          case 'move_profile': {
+            const profile = state.profiles.find(item => item.id === params.id);
+            if (fixture.failMove || !profile || profile.group !== params.from) throw new Error('会话分组已更改，请重试');
+            if (profile.group === params.to) return false;
+            if (!state.profiles.some(item => item.group === params.to)) throw new Error('目标分组已不存在');
+            profile.group = params.to;
+            storeProfiles();
+            return true;
+          }
           case 'save_settings':
             if (firstSettingsSave) {
               firstSettingsSave = false;
@@ -190,21 +221,46 @@ export async function fixture(page: Page, options: {
           case 'ssh_start': {
             const profile = params.connection ?? state.profiles.find(item => item.id === params.savedId);
             const id = params.id;
-            conversations.set(id, { event: params.events.id, index: 0, accepted: false, missingPassword: profile.auth === 'password' && !profile.hasSecret && !params.secret, host: profile.host, name: profile.name, user: profile.username });
+            conversations.set(id, {
+              event: params.events.id, index: 0, host: profile.host, name: profile.name, user: profile.username,
+              missingPassword: profile.auth === 'password' && (!profile.hasSecret || params.skipStored) && !params.secret,
+              stale: Boolean(options.stalePassword && options.stalePassword === params.savedId && profile.hasSecret
+                && profile.auth === 'password' && !params.skipStored && !params.secret && !fixture.updatedPassword),
+            });
             if (options.hostKey) emit(id, { type: 'hostKey', host: `[${profile.host}]:${profile.port}`, algorithm: 'ssh-ed25519', fingerprint: 'SHA256:fixtureFingerprintForHeadlessTest' });
-            else if (conversations.get(id)?.missingPassword) emit(id, { type: 'secretRequired', host: profile.host, username: profile.username, key: false });
-            else shell(id);
+            else authenticate(id);
             return;
           }
           case 'ssh_answer':
-            if (params.accept) {
-              const connected = conversations.get(params.id);
-              if (connected?.missingPassword) emit(params.id, { type: 'secretRequired', host: connected.host, username: connected.user, key: false });
-              else shell(params.id);
-            }
+            if (params.accept) authenticate(params.id);
             else emit(params.id, { type: 'closed', message: '主机密钥未获信任', error: true });
             return;
-          case 'ssh_secret': shell(params.id); return;
+          case 'ssh_secret': {
+            const conversation = conversations.get(params.id);
+            if (!conversation || params.request !== 1) throw new Error('认证请求已结束');
+            if (conversation.stale && params.value !== 'retry-fixture') {
+              emit(params.id, { type: 'closed', error: true, message: 'SSH 认证被服务器拒绝' });
+              return;
+            }
+            shell(params.id);
+            if (conversation.stale && !conversation.discarded) {
+              conversation.offer = true;
+              emit(params.id, { type: 'passwordUpdate', offer: { reference: 'target', name: conversation.name, jump: false } });
+            }
+            return;
+          }
+          case 'ssh_password_update': {
+            const conversation = conversations.get(params.id);
+            if (!conversation?.offer || params.reference !== 'target') throw new Error('密码更新确认已失效');
+            conversation.offer = false;
+            if (params.save) fixture.updatedPassword = true;
+            return;
+          }
+          case 'ssh_discard_password_updates': {
+            const conversation = conversations.get(params.id);
+            if (conversation) Object.assign(conversation, { offer: false, discarded: true });
+            return;
+          }
           case 'ssh_input':
             output(params.id, new TextDecoder().decode(Uint8Array.from(params.bytes)));
             return;

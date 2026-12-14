@@ -326,6 +326,12 @@
     background: var(--canvas); color: var(--tx); font-family: var(--mono); font-size: 12px; outline: none;
   }
   .auth-row input:focus { border-color: var(--line-3); }
+  .password-update {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px;
+    padding: 6px 10px; color: var(--tx-2); background: var(--raise);
+    border-bottom: 1px solid var(--line-2); font-size: 12px; overflow-wrap: anywhere;
+  }
+  .password-update-actions { display: flex; align-items: center; gap: 5px; margin-left: auto; flex: none; }
 
   /* 轻量文件预览/编辑浮窗 */
   .file-sheet {
@@ -578,8 +584,14 @@ h1, h2, h3, p { margin: 0; }
 .search-field { display: flex; align-items: center; gap: 6px; padding: 0 7px; background: var(--canvas); border: 1px solid var(--line-2); border-radius: 5px; color: var(--tx-3); }
 .search-field input { width: 100%; height: 26px; padding: 0; min-width: 0; outline: 0; background: none; border: 0; color: var(--tx); font-size: 12px; }
 .sidebar-list { flex: 1; overflow: auto; padding: 0 6px 10px; scrollbar-width: thin; }
-.group-label { display: flex; align-items: center; gap: 5px; width: 100%; padding: 9px 8px 4px; text-align: left; border: 0; background: transparent; color: var(--tx-3); font-size: 11px; font-weight: 500; }
+.session-group { border-radius: 6px; }
+.session-group.group-drop { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+.group-heading { position: relative; display: flex; align-items: center; gap: 2px; padding-right: 4px; }
+.group-label { display: flex; flex: 1; min-width: 0; align-items: center; gap: 5px; padding: 7px 8px 5px; text-align: left; border: 0; background: transparent; color: var(--tx-3); font-size: 11px; font-weight: 500; }
+.group-label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .group-label small { margin-left: auto; }
+.group-heading .group-add { width: 23px; height: 23px; flex: none; }
+.group-heading .group-menu { top: 100%; }
 .profile-wrap { display: flex; position: relative; border-radius: 6px; align-items: center; }
 .profile-wrap:hover, .profile-wrap.selected { background: var(--chrome-hi); }
 .profile-row { display: flex; align-items: center; text-align: left; flex: 1; min-width: 0; gap: 9px; padding: 6px 8px; background: none; border: 0; cursor: grab; }
@@ -657,6 +669,16 @@ input[type=checkbox], progress { accent-color: var(--accent); }
 .fields { display: grid; grid-template-columns: 2fr 1fr; gap: 9px 10px; }
 .fields .full { grid-column: 1 / -1; }
 .fields input { min-width: 0; }
+.group-field { position: relative; min-width: 0; }
+.group-field:has(.group-options) input { padding-right: 28px; }
+.group-field .group-options { position: absolute; bottom: 2px; right: 3px; width: 24px; height: 24px; }
+.group-options-list {
+  position: absolute; z-index: 2; top: calc(100% + 3px); inset-inline: 0; max-height: 144px;
+  overflow: auto; margin: 0; padding: 3px; list-style: none; background: var(--flyout);
+  border: 1px solid var(--line-2); border-radius: 6px; box-shadow: var(--shadow-fly);
+}
+.group-options-list li { padding: 5px 7px; border-radius: 4px; overflow-wrap: anywhere; cursor: pointer; }
+.group-options-list li:hover, .group-options-list li[aria-selected=true] { background: var(--chrome-hi); color: var(--tx); }
 .button-row { display: flex; justify-content: flex-end; gap: 7px; }
 .quick-list { max-height: min(50vh,340px); overflow: auto; display: grid; gap: 4px; }
 .quick-list button { justify-content: flex-start; text-align: left; padding: 9px; }

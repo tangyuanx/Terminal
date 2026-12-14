@@ -120,6 +120,13 @@ fn dpapi(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
 struct StoredProfile {
     profile: Profile,
     encrypted: Option<Vec<u8>>,
+    #[serde(skip)]
+    revision: u64,
+}
+
+pub(crate) struct SavedPassword {
+    id: String,
+    revision: u64,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +139,7 @@ pub enum SecretEdit {
 
 struct StoreData {
     profiles: Vec<StoredProfile>,
+    next_revision: u64,
     temporary: HashMap<String, Secret>,
     hosts: HashMap<String, String>,
     settings: Settings,
@@ -191,6 +199,7 @@ impl Store {
         settings.font_size = settings.font_size.clamp(10, 24);
         let data = StoreData {
             profiles: read_json(&root.join("profiles.json"))?,
+            next_revision: 1,
             hosts: read_json(&root.join("known-hosts.json"))?,
             settings,
             temporary: HashMap::new(),
@@ -262,29 +271,45 @@ impl Store {
                 previous.and_then(|p| data.temporary.get(&p.profile.id).cloned()),
             ),
             SecretEdit::Clear => (None, None),
-            SecretEdit::Replace { value } => {
-                let value = Zeroizing::new(value);
-                if value.len() > 16_384 {
-                    return Err("凭据太长".into());
-                }
-                if value.is_empty() {
-                    (None, None)
-                } else if self.protection.persistent() {
-                    (Some(self.protection.seal(value.as_bytes())?), None)
-                } else {
-                    (None, Some(value))
-                }
-            }
+            SecretEdit::Replace { value } => self.protect(Zeroizing::new(value))?,
         };
         let id = profile.id.clone();
         let mut profiles = data.profiles.clone();
-        let stored = StoredProfile { profile, encrypted };
+        let stored = StoredProfile {
+            profile,
+            encrypted,
+            revision: data.next_revision,
+        };
         match index {
             Some(index) => profiles[index] = stored,
             None => profiles.push(stored),
         }
+        self.commit_profiles(&mut data, profiles)?;
+        data.next_revision += 1;
+        Self::set_temporary(&mut data, id, temporary);
+        Ok(())
+    }
+
+    fn protect(&self, value: Secret) -> Result<(Option<Vec<u8>>, Option<Secret>)> {
+        if value.len() > 16_384 {
+            return Err("凭据太长".into());
+        }
+        if value.is_empty() {
+            Ok((None, None))
+        } else if self.protection.persistent() {
+            Ok((Some(self.protection.seal(value.as_bytes())?), None))
+        } else {
+            Ok((None, Some(value)))
+        }
+    }
+
+    fn commit_profiles(&self, data: &mut StoreData, profiles: Vec<StoredProfile>) -> Result<()> {
         write_json(&self.root.join("profiles.json"), &profiles)?;
         data.profiles = profiles;
+        Ok(())
+    }
+
+    fn set_temporary(data: &mut StoreData, id: String, temporary: Option<Secret>) {
         match temporary {
             Some(secret) => {
                 data.temporary.insert(id, secret);
@@ -293,20 +318,71 @@ impl Store {
                 data.temporary.remove(&id);
             }
         }
-        Ok(())
     }
 
     pub fn delete_profile(&self, id: &str) -> Result<()> {
         let mut data = self.data.lock().unwrap();
         let mut profiles = data.profiles.clone();
         profiles.retain(|p| p.profile.id != id);
-        write_json(&self.root.join("profiles.json"), &profiles)?;
-        data.profiles = profiles;
+        self.commit_profiles(&mut data, profiles)?;
         data.temporary.remove(id);
         Ok(())
     }
 
-    pub fn resolve(&self, id: &str, use_stored: bool) -> Result<(Connection, Option<Secret>)> {
+    pub(crate) fn move_profile(&self, id: &str, from: &str, to: &str) -> Result<bool> {
+        let mut data = self.data.lock().unwrap();
+        let index = data
+            .profiles
+            .iter()
+            .position(|p| p.profile.id == id)
+            .ok_or("会话已删除")?;
+        if data.profiles[index].profile.group != from {
+            return Err("会话分组已更改，请重试".into());
+        }
+        if from == to {
+            return Ok(false);
+        }
+        if to.is_empty() || !data.profiles.iter().any(|p| p.profile.group == to) {
+            return Err("目标分组已不存在".into());
+        }
+        let mut profiles = data.profiles.clone();
+        profiles[index].profile.group = to.to_owned();
+        self.commit_profiles(&mut data, profiles)?;
+        Ok(true)
+    }
+
+    pub(crate) fn replace_saved_password(
+        &self,
+        record: SavedPassword,
+        value: Secret,
+    ) -> Result<()> {
+        let mut data = self.data.lock().unwrap();
+        let index = data
+            .profiles
+            .iter()
+            .position(|p| p.profile.id == record.id)
+            .ok_or("会话已删除")?;
+        let current = &data.profiles[index];
+        if current.revision != record.revision
+            || current.profile.connection.auth != AuthKind::Password
+        {
+            return Err("会话或凭据已更改，请重新连接".into());
+        }
+        let (encrypted, temporary) = self.protect(value)?;
+        let mut profiles = data.profiles.clone();
+        profiles[index].encrypted = encrypted;
+        profiles[index].revision = data.next_revision;
+        self.commit_profiles(&mut data, profiles)?;
+        data.next_revision += 1;
+        Self::set_temporary(&mut data, record.id, temporary);
+        Ok(())
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        id: &str,
+        use_stored: bool,
+    ) -> Result<(Connection, Option<Secret>, Option<SavedPassword>)> {
         let data = self.data.lock().unwrap();
         let stored = data
             .profiles
@@ -328,7 +404,13 @@ impl Store {
         } else {
             None
         };
-        Ok((stored.profile.connection.clone(), secret))
+        let password = (stored.profile.connection.auth == AuthKind::Password
+            && secret.as_ref().is_some_and(|value| !value.is_empty()))
+        .then(|| SavedPassword {
+            id: id.to_owned(),
+            revision: stored.revision,
+        });
+        Ok((stored.profile.connection.clone(), secret, password))
     }
 
     pub fn host_fingerprint(&self, host: &str) -> Option<String> {
@@ -434,6 +516,150 @@ mod tests {
         SecretEdit::Replace {
             value: value.into(),
         }
+    }
+
+    #[test]
+    fn saved_password_replacement_is_bound_to_the_original_password_record() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().into(), Box::new(PlatformProtector)).unwrap();
+        let ticket = |id| store.resolve(id, true).unwrap().2.unwrap();
+        let matches_secret = |id, value| {
+            store
+                .resolve(id, true)
+                .unwrap()
+                .1
+                .is_some_and(|secret| secret.as_str() == value)
+        };
+        for id in ["one", "other"] {
+            store
+                .save_profile(profile(id), replace("old-fixture"), None)
+                .unwrap();
+        }
+        assert!(store.resolve("one", false).unwrap().2.is_none());
+        let expired_by_save = ticket("one");
+        store
+            .replace_saved_password(ticket("one"), Zeroizing::new("new-fixture".into()))
+            .unwrap();
+        assert!(
+            store
+                .replace_saved_password(expired_by_save, Zeroizing::new("stale-fixture".into()))
+                .is_err()
+        );
+        assert!(matches_secret("one", "new-fixture"));
+        assert!(matches_secret("other", "old-fixture"));
+        drop(store);
+        let store = Store::open(root.path().into(), Box::new(PlatformProtector)).unwrap();
+        for (id, expected) in [("one", "new-fixture"), ("other", "old-fixture")] {
+            let actual = store.resolve(id, true).unwrap().1;
+            if cfg!(windows) {
+                assert!(actual.is_some_and(|secret| secret.as_str() == expected));
+            } else {
+                assert!(actual.is_none());
+                store
+                    .save_profile(profile(id), replace(expected), None)
+                    .unwrap();
+            }
+        }
+        let ticket = |id| store.resolve(id, true).unwrap().2.unwrap();
+        let matches_secret = |id, value| {
+            store
+                .resolve(id, true)
+                .unwrap()
+                .1
+                .is_some_and(|secret| secret.as_str() == value)
+        };
+
+        let edited = ticket("one");
+        let mut renamed = profile("one");
+        renamed.connection.name = "Edited".into();
+        store.save_profile(renamed, SecretEdit::Keep, None).unwrap();
+        assert!(
+            store
+                .replace_saved_password(edited, Zeroizing::new("stale-fixture".into()))
+                .is_err()
+        );
+        assert!(matches_secret("one", "new-fixture"));
+
+        let deleted = ticket("one");
+        store.delete_profile("one").unwrap();
+        let mut key = profile("one");
+        key.connection.auth = AuthKind::Key;
+        key.connection.key_path = "/synthetic".into();
+        store
+            .save_profile(key, replace("key-fixture"), None)
+            .unwrap();
+        assert!(store.resolve("one", true).unwrap().2.is_none());
+        assert!(
+            store
+                .replace_saved_password(deleted, Zeroizing::new("stale-fixture".into()))
+                .is_err()
+        );
+        assert!(matches_secret("one", "key-fixture"));
+    }
+
+    #[test]
+    fn move_profile_preserves_legacy_records_credentials_and_concurrent_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = root.path().join("profiles.json");
+        fs::write(&disk, br#"[{"profile":{"id":"legacy","group":"","name":"Old","host":"old.example","port":22,"username":"ops","auth":"password","keyPath":""},"encrypted":null}]"#).unwrap();
+        let store = Store::open(root.path().into(), Box::new(PlatformProtector)).unwrap();
+        assert_eq!(store.profiles()[0].profile.id, "legacy");
+        let mut jump = profile("jump");
+        jump.group = "destination".into();
+        store
+            .save_profile(jump, replace("jump-fixture"), None)
+            .unwrap();
+        let mut host = profile("host");
+        host.connection.auth = AuthKind::Key;
+        host.connection.key_path = "/synthetic-key".into();
+        host.connection.jump_profile = Some("jump".into());
+        store
+            .save_profile(host.clone(), replace("key-fixture"), None)
+            .unwrap();
+        // An edit to a different field survives a move made from an older sidebar snapshot.
+        host.connection.name = "Edited".into();
+        store.save_profile(host, SecretEdit::Keep, None).unwrap();
+        let before: serde_json::Value = read_json(&disk).unwrap();
+        assert!(store.move_profile("host", "lab", "destination").unwrap());
+        let mut expected = before.clone();
+        expected[2]["profile"]["group"] = "destination".into();
+        let moved: serde_json::Value = read_json(&disk).unwrap();
+        assert_eq!(moved, expected);
+        assert!(
+            store
+                .resolve("host", true)
+                .unwrap()
+                .1
+                .is_some_and(|secret| secret.as_str() == "key-fixture")
+        );
+        assert!(store.move_profile("host", "lab", "destination").is_err());
+        let bytes = fs::read(&disk).unwrap();
+        assert!(
+            !store
+                .move_profile("host", "destination", "destination")
+                .unwrap()
+        );
+        assert_eq!(fs::read(&disk).unwrap(), bytes);
+        assert!(store.move_profile("legacy", "", "destination").unwrap());
+        assert!(
+            store
+                .move_profile("legacy", "destination", "deleted-group")
+                .is_err()
+        );
+        drop(store);
+        let reopened = Store::open(root.path().into(), Box::new(PlatformProtector)).unwrap();
+        assert!(
+            reopened
+                .profiles()
+                .iter()
+                .all(|entry| entry.profile.group == "destination")
+        );
+        let host = reopened.profiles().pop().unwrap();
+        assert_eq!(
+            host.profile.connection.jump_profile.as_deref(),
+            Some("jump")
+        );
+        assert_eq!(host.has_secret, cfg!(windows));
     }
 
     #[test]

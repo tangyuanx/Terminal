@@ -20,6 +20,7 @@ type PaneProps = {
   dragOver: (event: DragEvent) => void; dragLeave: (event: DragEvent) => void; onDrop: (event: DragEvent) => void; select: () => void; quick: () => void; direct: () => void;
   send: (text: string, broadcast: boolean, binary?: boolean) => void;
   reconnect: () => void;
+  notify: (message: string) => void;
   addHighlight: (value: string) => void;
   locatePath: (value: string) => void;
   openLog: () => void;
@@ -33,6 +34,7 @@ export function TerminalPane(props: PaneProps) {
   const state = useSyncExternalStore(pane.subscribe, pane.snapshot);
   const terminalHost = useRef<HTMLDivElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
+  const secretInput = useRef<HTMLInputElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<(() => void) | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
@@ -44,7 +46,6 @@ export function TerminalPane(props: PaneProps) {
   const [matches, setMatches] = useState({ resultIndex: -1, resultCount: 0 });
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [regex, setRegex] = useState(false);
-  const [password, setPassword] = useState('');
   const alertsOnly = Boolean(state.filter);
   const setAlertsOnly = (enabled: boolean) => pane.setFilter(enabled);
   const [review, setReview] = useState<{ text: string; line: number; level: 'e' | 'w' }[]>([]);
@@ -57,7 +58,7 @@ export function TerminalPane(props: PaneProps) {
   const [menu, setMenu] = useState<{ x: number; y: number; selection: string } | null>(null);
   const [alternate, setAlternate] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
-  const credential = state.secretRequest;
+  const credential = active && visible ? state.secretRequest : undefined;
   const [reviewIndex, setReviewIndex] = useState(0);
   const reviewResults = review.filter(item => {
     if (!query) return true;
@@ -70,7 +71,6 @@ export function TerminalPane(props: PaneProps) {
   useEffect(() => {
     reviewRef.current?.querySelector('[aria-current=true]')?.scrollIntoView({ block: 'nearest' });
   }, [reviewIndex]);
-  useEffect(() => { setPassword(''); }, [credential]);
   const hasTerminal = Boolean(state.target);
 
   useEffect(() => {
@@ -368,6 +368,14 @@ export function TerminalPane(props: PaneProps) {
         <IconButton icon="close" label="关闭窗格" onClick={props.close}/>
       </div>
     </header>}
+    {active && state.passwordOffers?.map(offer => <div key={offer.reference} className="password-update">
+      <span role="status">已使用新密码连接{offer.jump ? '跳板主机' : ''}「{offer.name}」，是否更新已保存密码？</span>
+      <div className="password-update-actions">
+        <button type="button" className="btn sm primary" onClick={() => void pane.answerPasswordUpdate(offer, true, props.notify)}>更新密码</button>
+        <button type="button" className="btn sm" onClick={() => void pane.answerPasswordUpdate(offer, false, props.notify)}>暂不</button>
+        <IconButton icon="close" label="关闭密码更新提示" onClick={() => void pane.answerPasswordUpdate(offer, false, props.notify)}/>
+      </div>
+    </div>)}
     <div className="term">
       {!alternate && !alertsOnly && history !== null && records.length > 0 &&
         <CommandHistory blocks={records} initial={history} copy={copy} close={closeHistory}/>}
@@ -408,12 +416,18 @@ export function TerminalPane(props: PaneProps) {
         <code className="mono">{state.hostKey.algorithm} · {state.hostKey.fingerprint}</code>
         <div className="auth-row"><button className="btn sm" onClick={() => void pane.answer(false)}>拒绝连接</button><button className="btn sm primary" onClick={() => void pane.answer(true)}>信任并连接</button></div>
       </div></div>}
-      {credential && <div className="inline-panel"><form className="auth-card" key={`${credential.username}@${credential.host}`}
-        onSubmit={event => { event.preventDefault(); void pane.submitSecret(password); setPassword(''); }}>
+      {credential && <div className="inline-panel"><form className="auth-card" key={credential.request}
+        onSubmit={event => {
+          event.preventDefault();
+          if (!secretInput.current) return;
+          const value = secretInput.current.value;
+          secretInput.current.value = '';
+          void pane.submitSecret(value);
+        }}>
         <strong>{!credential.key ? '输入 SSH 密码' : '输入私钥口令'}</strong>
         <p className="mono">{credential.username}@{credential.host}</p>
         <div className="auth-row"><input type="password" aria-label={!credential.key ? '密码' : '私钥口令'}
-          autoFocus autoComplete="off" required={!credential.key} value={password} onChange={event => setPassword(event.target.value)}/>
+          ref={secretInput} autoFocus autoComplete="off" required={!credential.key}/>
           <button type="submit" className="btn sm primary">连接</button><button className="btn sm" type="button" onClick={() => pane.cancelSecret()}>取消</button></div>
       </form></div>}
       {!hasTerminal && !credential && <div className="empty-pane">

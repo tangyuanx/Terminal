@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { bridge, type ArchivePreview } from './bridge';
 import { ConnectionForm, Dialog, SettingsForm } from './Forms';
@@ -14,7 +14,7 @@ import { useTerminalSettings } from './terminalSettings';
 const TerminalPane = lazy(() => import('./TerminalPane').then(module => ({ default: module.TerminalPane })));
 
 type Modal = { type: 'direct'; pane: Pane; tab: string }
-  | { type: 'save' | 'edit' | 'duplicate'; profile?: Profile }
+  | { type: 'save' | 'edit' | 'duplicate'; profile?: Profile; group?: string }
   | { type: 'delete'; profile: Profile }
   | { type: 'settings'; section?: 'terminal' | 'highlight' | 'logs' | 'hosts' | 'snippets' | 'keys' | 'about' };
 
@@ -51,24 +51,31 @@ function Divider({ axis, value, change }: { axis: 'horizontal' | 'vertical'; val
     }}/>;
 }
 
-function SessionSidebar({ profiles, connect, edit, drag, header, local, children }: {
+function SessionSidebar({
+  profiles, connect, edit, drag, collapsed, setCollapsed, dropGroup, dragOverGroup, dragLeaveGroup, onDropGroup, header, local, children,
+}: {
   profiles: Profile[];
   connect: (profile: Profile) => void;
   edit: (modal: Modal) => void;
   drag: (event: DragEvent, profile: Profile) => void;
+  collapsed: Set<string>;
+  setCollapsed: React.Dispatch<React.SetStateAction<Set<string>>>;
+  dropGroup?: string;
+  dragOverGroup: (event: DragEvent, group: string) => void;
+  dragLeaveGroup: (event: DragEvent, group: string) => void;
+  onDropGroup: (event: DragEvent, group: string) => Promise<boolean>;
   header: React.ReactNode;
   local: React.ReactNode;
   children: React.ReactNode;
 }) {
   const [query, setQuery] = useState('');
-  const [collapsed, setCollapsed] = useState(() => new Set(preference<string[]>('collapsedGroups', [])));
-  useEffect(() => { localStorage.setItem('terminal.collapsedGroups', JSON.stringify([...collapsed])); }, [collapsed]);
-  const [menu, setMenu] = useState<string | null>(null);
+  const [filteredCollapsed, setFilteredCollapsed] = useState(new Set<string>());
+  const [menu, setMenu] = useState<{ type: 'group' | 'profile'; id: string } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const groups = new Map<string, Profile[]>();
   for (const profile of profiles) {
     if (!fuzzy(`${profile.name} ${profile.group} ${profile.username}@${profile.host}:${profile.port}`, query)) continue;
-    const group = profile.group || '未分组';
+    const group = profile.group;
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group)?.push(profile);
   }
@@ -78,35 +85,77 @@ function SessionSidebar({ profiles, connect, edit, drag, header, local, children
     document.addEventListener('click', close);
     return () => document.removeEventListener('click', close);
   }, [menu]);
+  const filter = (value: string) => { setQuery(value); setFilteredCollapsed(new Set()); };
   return <>
     {header}
-    <div className="sidebar-filter"><label className="search-field"><Icon name="search"/><input aria-label="筛选会话" placeholder="筛选会话" value={query} onChange={event => setQuery(event.target.value)}/>{query && <IconButton icon="close" label="清空筛选" onClick={() => setQuery('')}/>}</label></div>
+    <div className="sidebar-filter"><label className="search-field"><Icon name="search"/><input aria-label="筛选会话" placeholder="筛选会话" value={query} onChange={event => filter(event.target.value)}/>{query && <IconButton icon="close" label="清空筛选" onClick={() => filter('')}/>}</label></div>
     <div className="sidebar-list">
       {local}
-      {[...groups].map(([group, entries]) => <section key={group}>
-        <button className="group-label" aria-expanded={!collapsed.has(group) || Boolean(query)} onClick={() => {
-          setCollapsed(previous => { const next = new Set(previous); if (next.has(group)) next.delete(group); else next.add(group); return next; });
-        }}>
-          <Icon name={collapsed.has(group) && !query ? 'chevron' : 'down'} size={13}/><Icon name="folder" size={14}/>
-          <span>{group}</span><small>{entries.length}</small>
-        </button>
-        {(!collapsed.has(group) || query) && entries.map(profile => <div key={profile.id} className={`profile-wrap ${selected === profile.id ? 'selected' : ''}`}>
+      {[...groups].map(([group, entries]) => {
+        const collapseKey = group || '未分组';
+        const expanded = !(query ? filteredCollapsed : collapsed).has(collapseKey);
+        const toggle = () => (query ? setFilteredCollapsed : setCollapsed)(previous => {
+          const next = new Set(previous);
+          if (next.has(collapseKey)) next.delete(collapseKey);
+          else next.add(collapseKey);
+          return next;
+        });
+        const add = () => { setMenu(null); edit({ type: 'save', group }); };
+        const openMenu = () => setMenu({ type: 'group', id: group });
+        return <section key={group} className={`session-group ${dropGroup === group ? 'group-drop' : ''}`}
+          onDragOver={group ? event => dragOverGroup(event, group) : undefined}
+          onDragLeave={group ? event => dragLeaveGroup(event, group) : undefined}
+          onDrop={group ? event => { void onDropGroup(event, group).then(moved => {
+            if (moved) setFilteredCollapsed(previous => new Set([...previous].filter(name => name !== group)));
+          }); } : undefined}>
+          <div className="group-heading" onContextMenu={group ? event => { event.preventDefault(); openMenu(); } : undefined}>
+            <button className="group-label" aria-expanded={expanded} aria-haspopup={group ? 'menu' : undefined} onClick={toggle}
+              onKeyDown={event => {
+                if (group && (event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10')) {
+                  event.preventDefault(); openMenu();
+                }
+              }}>
+              <Icon name={expanded ? 'down' : 'chevron'} size={13}/><Icon name="folder" size={14}/>
+              <span>{group || '未分组'}</span><small>{entries.length}</small>
+            </button>
+            {group && <button type="button" className="icon-button group-add" title="新建会话到此分组"
+              aria-label={`新建会话到「${group}」`} onClick={add}><Icon name="plus" size={14}/></button>}
+            {menu?.type === 'group' && menu.id === group && <div className="profile-menu group-menu" role="menu" aria-label={`管理分组 ${group}`}
+              onKeyDown={event => {
+                if (event.key === 'Escape') {
+                  event.currentTarget.parentElement?.querySelector<HTMLButtonElement>('.group-label')?.focus();
+                  setMenu(null);
+                } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                  event.preventDefault();
+                  const entries = Array.from(event.currentTarget.querySelectorAll('button'));
+                  entries.find(entry => entry !== document.activeElement)?.focus();
+                }
+              }}>
+              <button role="menuitem" autoFocus onClick={add}><Icon name="plus"/>新建会话到此分组</button>
+              <button role="menuitem" onClick={event => {
+                event.currentTarget.closest('.group-heading')?.querySelector<HTMLButtonElement>('.group-label')?.focus();
+                toggle(); setMenu(null);
+              }}><Icon name={expanded ? 'chevron' : 'down'}/>{expanded ? '折叠分组' : '展开分组'}</button>
+            </div>}
+          </div>
+          {expanded && entries.map(profile => <div key={profile.id} className={`profile-wrap ${selected === profile.id ? 'selected' : ''}`}>
           <button className="profile-row" draggable onDragStart={event => drag(event, profile)} title={`双击连接 ${profile.name}`}
             onClick={() => setSelected(profile.id)} onDoubleClick={() => connect(profile)}
             onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); connect(profile); } }}
-            onContextMenu={event => { event.preventDefault(); setMenu(profile.id); }}>
+            onContextMenu={event => { event.preventDefault(); setMenu({ type: 'profile', id: profile.id }); }}>
             <span className="profile-icon"><Icon name="server" size={15}/></span><span className="profile-text"><strong>{profile.name}</strong><small>{profile.username}@{profile.host}</small></span>
           </button>
-          <button className="icon-button profile-more" aria-label={`管理 ${profile.name}`} aria-expanded={menu === profile.id}
-            onClick={event => { event.stopPropagation(); setMenu(value => value === profile.id ? null : profile.id); }}><Icon name="more"/></button>
-          {menu === profile.id && <div className="profile-menu">
+          <button className="icon-button profile-more" aria-label={`管理 ${profile.name}`} aria-expanded={menu?.type === 'profile' && menu.id === profile.id}
+            onClick={event => { event.stopPropagation(); setMenu(value => value?.type === 'profile' && value.id === profile.id ? null : { type: 'profile', id: profile.id }); }}><Icon name="more"/></button>
+          {menu?.type === 'profile' && menu.id === profile.id && <div className="profile-menu">
             <button onClick={() => connect(profile)}><Icon name="bolt"/> 连接</button>
             <button onClick={() => edit({ type: 'edit', profile })}><Icon name="edit"/> 编辑</button>
             <button onClick={() => edit({ type: 'duplicate', profile })}><Icon name="copy"/> 复制</button>
             <button className="error" onClick={() => edit({ type: 'delete', profile })}><Icon name="trash"/> 删除</button>
           </div>}
         </div>)}
-      </section>)}
+        </section>;
+      })}
       {!groups.size && <p className="sidebar-empty">{profiles.length ? '没有匹配的会话' : '还没有保存的会话'}</p>}
       {children}
     </div>
@@ -230,6 +279,8 @@ function Palette({ mode, left, commands, close, direct }: {
 
 export function Workspace({ initial }: { initial: Bootstrap }) {
   const [profiles, setProfiles] = useState(initial.profiles);
+  const [collapsedGroups, setCollapsedGroups] = useState(() => new Set(preference<string[]>('collapsedGroups', [])));
+  useEffect(() => { localStorage.setItem('terminal.collapsedGroups', JSON.stringify([...collapsedGroups])); }, [collapsedGroups]);
   const [tabs, setTabs] = useState<Tab[]>(() => {
     const restored = restoreTabs(initial.profiles);
     return restored.length ? restored : [makeTab(bridge, '工作区')];
@@ -262,7 +313,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
   const [workspaceEdit, setWorkspaceEdit] = useState<string>();
   const [droppedFiles, setDroppedFiles] = useState<{ pane: Pane; id: string; files: File[] }>();
   const [transferPanes, setTransferPanes] = useState<Set<Pane>>(new Set());
-  type Drop = { pane: string; zone: Zone } | 'titlebar' | null;
+  type Drop = { pane: string; zone: Zone } | { group: string } | 'titlebar' | null;
   const [drop, renderDrop] = useState<Drop>(null);
   const dropTarget = useRef<Drop>(null);
   const setDrop = (value: Drop) => { dropTarget.current = value; renderDrop(value); };
@@ -272,9 +323,14 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
   const drag = useRef<DragItem | null>(null);
   const tab = tabs.find(item => item.id === tabId) ?? tabs[0];
   const activePane = tab.panes[tab.active];
+  const selectedPane = modal?.type === 'settings' ? undefined : activePane;
   const activeState = useSyncExternalStore(activePane.subscribe, activePane.snapshot);
   const resolvedTheme = theme === 'system' ? systemTheme : theme;
 
+  useLayoutEffect(() => {
+    selectedPane?.setSelected(true);
+    return () => selectedPane?.setSelected(false);
+  }, [selectedPane]);
   useEffect(() => { void bridge.ready(initial.hiddenSmoke).catch(reason => setMessage(String(reason))); }, []);
   useEffect(() => {
     const media = matchMedia('(prefers-color-scheme: dark)');
@@ -380,11 +436,39 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     patch(tab.id, relayout(tab, rest, activePane, tab.layout === 3));
   };
   const beginDrag = (event: DragEvent, item: DragItem) => {
+    setDrop(null);
     drag.current = item;
-    event.dataTransfer.effectAllowed = item.kind === 'host' ? 'copy' : 'move';
+    event.dataTransfer.effectAllowed = item.kind === 'host' ? 'copyMove' : 'move';
     event.dataTransfer.setData('application/x-terminal-pane', item.kind);
   };
   const finishDrag = () => { drag.current = null; setDrop(null); };
+  const groupDragOver = (event: DragEvent, group: string) => {
+    const item = drag.current;
+    if (item?.kind !== 'host') return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    setDrop(item.profile.group === group ? null : { group });
+  };
+  const groupDrop = async (event: DragEvent, group: string) => {
+    const item = drag.current;
+    if (item?.kind !== 'host') return false;
+    event.preventDefault();
+    finishDrag();
+    const { id, name, group: from } = item.profile;
+    if (from === group) return false;
+    try {
+      const moved = await bridge.moveProfile(id, from, group);
+      if (moved) {
+        setProfiles(values => values.map(profile => profile.id === id && profile.group === from ? { ...profile, group } : profile));
+        setCollapsedGroups(previous => new Set([...previous].filter(value => value !== group)));
+        setMessage(`已将「${name}」移至「${group}」`);
+      }
+      return moved;
+    } catch (error) {
+      setMessage(`移动会话失败：${String(error)}`);
+      return false;
+    }
+  };
   const detach = (pane: Pane, source: Tab) => {
     if (source.panes.length === 1) { setTabId(source.id); return; }
     const added = { ...makeTab(bridge, pane.snapshot().target?.connection.name || '工作区'), panes: [pane] };
@@ -548,13 +632,17 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
   return <div className={`workspace win ${statusVisible ? '' : 'status-hidden'}`} data-theme={resolvedTheme}
     onPointerDown={event => {
       const target = event.target as HTMLElement;
-      if (drawer && !pinned && !target.closest('.sidebar, .sb-toggle, .fly, .pal, .file-sheet')) setDrawer(null);
+      if (drawer && !pinned && !target.closest('.sidebar, .sb-toggle, .fly, .pal, .file-sheet, .dialog')) setDrawer(null);
       if (menu && !target.closest('.fly, .nt-menu')) setMenu(null);
       if (palette === 'connect' && !target.closest('.pal, .nt-add')) setPalette(null);
     }} onDragEnd={finishDrag}>
     <header className={`titlebar ${drop === 'titlebar' ? 'tab-drop' : ''}`}
-      onDragOver={event => { if (drag.current?.kind === 'pane' || drag.current?.kind === 'host') { event.preventDefault(); setDrop('titlebar'); } }}
-      onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDrop(null); }}
+      onDragOver={event => {
+        if (drag.current?.kind === 'pane' || drag.current?.kind === 'host') {
+          event.preventDefault(); event.dataTransfer.dropEffect = drag.current.kind === 'host' ? 'copy' : 'move'; setDrop('titlebar');
+        }
+      }}
+      onDragLeave={event => { if (dropTarget.current === 'titlebar' && !event.currentTarget.contains(event.relatedTarget as Node)) setDrop(null); }}
       onDrop={event => {
         event.preventDefault();
         const item = drag.current;
@@ -609,6 +697,13 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
         <SessionSidebar profiles={profiles} connect={profile => newTab(profileTarget(profile))}
           edit={value => { setFormError(''); setModal(value); }}
           drag={(event, profile) => beginDrag(event, { kind: 'host', profile })} header={drawerHead()}
+          collapsed={collapsedGroups} setCollapsed={setCollapsedGroups}
+          dropGroup={drop && typeof drop === 'object' && 'group' in drop ? drop.group : undefined}
+          dragOverGroup={groupDragOver} onDropGroup={groupDrop} dragLeaveGroup={(event, group) => {
+            const current = dropTarget.current;
+            if (current && typeof current === 'object' && 'group' in current && current.group === group
+              && !event.currentTarget.contains(event.relatedTarget as Node)) setDrop(null);
+          }}
           local={<section><div className="mhead">本地终端</div>{localCommands.map(item => <button key={item.title} className="mi" onClick={item.run}><Icon name="terminal"/>{item.title}</button>)}</section>}>
           <section><button className="sb-group" aria-expanded={!workspacesCollapsed} onClick={() => setWorkspacesCollapsed(!workspacesCollapsed)}>
             <Icon name={workspacesCollapsed ? 'chevron' : 'down'} size={12}/><span>工作区</span><span className="cnt">{saved.length}</span>
@@ -645,32 +740,38 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
               fontSize={settings.fontSize} adjustFont={adjustFont} theme={resolvedTheme} bridge={bridge}
               multi={item.panes.length > 1} zoomed={Boolean(item.zoom)} broadcast={item.broadcast}
               zoom={zoom} close={() => removePane(pane)} dragStart={event => beginDrag(event, { kind: 'pane', pane })}
-              dropLabel={typeof drop === 'object' && drop?.pane === pane.id
+              dropLabel={drop && typeof drop === 'object' && 'pane' in drop && drop.pane === pane.id
                 ? drag.current?.kind === 'pane' ? '互换窗格位置' : !drag.current ? '松开以上传文件' : undefined : undefined}
-              dropZone={typeof drop === 'object' && drop?.pane === pane.id ? drop.zone : undefined}
+              dropZone={drop && typeof drop === 'object' && 'pane' in drop && drop.pane === pane.id ? drop.zone : undefined}
               dragOver={event => {
                 const item = drag.current;
                 if (pane.fileSession() && event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDrop({ pane: pane.id, zone: 'center' }); return; }
                 if (!item || item.kind === 'pane' && item.pane === pane || item.kind === 'tab' && item.tab.id === tab.id) return;
                 event.preventDefault();
+                event.dataTransfer.dropEffect = item.kind === 'host' ? 'copy' : 'move';
                 const rect = event.currentTarget.getBoundingClientRect();
                 const x = (event.clientX - rect.left) / rect.width;
                 const y = (event.clientY - rect.top) / rect.height;
                 const zone = item.kind === 'pane' ? 'center' : x < .28 ? 'left' : x > .72 ? 'right' : y < .28 ? 'top' : y > .72 ? 'bottom' : 'center';
                 setDrop({ pane: pane.id, zone });
               }}
-              dragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDrop(null); }}
+              dragLeave={event => {
+                const current = dropTarget.current;
+                if (current && typeof current === 'object' && 'pane' in current && current.pane === pane.id
+                  && !event.currentTarget.contains(event.relatedTarget as Node)) setDrop(null);
+              }}
               onDrop={event => {
                 if (pane.fileSession() && event.dataTransfer.files.length) {
                   event.preventDefault(); setDroppedFiles({ pane, files: Array.from(event.dataTransfer.files), id: newId() }); finishDrag();
                   patch(item.id, { active: index }); setDrawer('files'); return;
                 }
                 const preview = dropTarget.current;
-                if (drag.current && typeof preview === 'object' && preview?.pane === pane.id) {
+                if (drag.current && preview && typeof preview === 'object' && 'pane' in preview && preview.pane === pane.id) {
                   event.preventDefault(); dropOnPane(pane, preview.zone, drag.current); finishDrag();
                 }
               }}
               select={() => patch(item.id, { active: index })}
+              notify={setMessage}
               direct={() => direct(pane)} quick={quick} addHighlight={createRule} openLog={() => showLog(pane)}
               locatePath={path => {
                 if (!pane.fileSession()) return;
@@ -758,6 +859,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     {modal && (modal.type === 'direct' || modal.type === 'save' || modal.type === 'edit' || modal.type === 'duplicate') &&
       <ConnectionForm key={modal.type === 'direct' ? `direct-${modal.pane.id}` : `${modal.type}-${modal.profile?.id ?? ''}`}
         mode={modal.type} original={modal.type === 'direct' ? undefined : modal.profile}
+        initialGroup={modal.type === 'direct' ? undefined : modal.group}
         persistent={initial.persistentSecrets} profiles={profiles} close={() => setModal(null)}
         submit={async (connection, group, edit) => {
           if (modal.type === 'direct') {

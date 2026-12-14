@@ -2,7 +2,7 @@ use crate::{
     ansi::{self, Highlighter, Utf8Chunks},
     logging,
     model::{AuthKind, Connection, Settings},
-    store::Store,
+    store::{SavedPassword, Store},
 };
 use russh::{
     ChannelMsg, Disconnect, Pty, client,
@@ -27,6 +27,7 @@ const DISPLAY_DELAY: Duration = Duration::from_millis(18);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 const FILE_CHANNELS: u32 = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const PASSWORD_UPDATE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct Size {
@@ -55,8 +56,12 @@ pub enum Event {
         host: String,
         username: String,
         key: bool,
+        request: u32,
     },
     Connected,
+    PasswordUpdate {
+        offer: PasswordOffer,
+    },
     Rtt {
         milliseconds: u64,
     },
@@ -81,19 +86,116 @@ struct Session {
     highlight: watch::Sender<bool>,
     decision: Arc<Mutex<Option<Decision>>>,
     secret: SecretRequest,
+    passwords: Arc<PasswordUpdates>,
     cancelled: CancellationToken,
     finished: CancellationToken,
     files: Arc<FileChannel>,
     file_slots: Arc<Semaphore>,
 }
 
-type SecretRequest = Arc<Mutex<Option<oneshot::Sender<Zeroizing<String>>>>>;
+#[derive(Default)]
+struct SecretRequests {
+    sequence: u32,
+    pending: Option<oneshot::Sender<Zeroizing<String>>>,
+}
+
+type SecretRequest = Arc<Mutex<SecretRequests>>;
 
 type FileChannel = tokio::sync::OnceCell<Arc<client::Handle<HostVerifier>>>;
 
 enum SessionKind {
-    Ssh(Connection, Option<Zeroizing<String>>),
+    Ssh(Connection, Credential, bool),
     Local(crate::local::Shell),
+}
+
+pub(crate) struct Credential {
+    pub secret: Option<Zeroizing<String>>,
+    pub saved_password: Option<SavedPassword>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PasswordOffer {
+    reference: &'static str,
+    name: String,
+    jump: bool,
+}
+
+struct PendingPassword {
+    offer: PasswordOffer,
+    record: SavedPassword,
+    value: Zeroizing<String>,
+    expires: Option<Instant>,
+}
+
+struct PasswordUpdates(Mutex<Option<Vec<PendingPassword>>>);
+
+impl PasswordUpdates {
+    fn disable(&self) {
+        self.0.lock().unwrap().take();
+    }
+
+    fn stage(&self, record: SavedPassword, value: Zeroizing<String>, name: String, jump: bool) {
+        if let Some(pending) = self.0.lock().unwrap().as_mut() {
+            pending.push(PendingPassword {
+                offer: PasswordOffer {
+                    reference: if jump { "jump" } else { "target" },
+                    name,
+                    jump,
+                },
+                record,
+                value,
+                expires: None,
+            });
+        }
+    }
+
+    fn publish(self: &Arc<Self>, sink: &Sink) -> Result<()> {
+        let expires = Instant::now() + PASSWORD_UPDATE_TTL;
+        let offers = {
+            let mut guard = self.0.lock().unwrap();
+            guard
+                .as_mut()
+                .into_iter()
+                .flatten()
+                .map(|pending| {
+                    pending.expires = Some(expires);
+                    pending.offer.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        if offers.is_empty() {
+            return Ok(());
+        }
+        let updates = Arc::downgrade(self);
+        tokio::spawn(async move {
+            sleep_until(expires).await;
+            if let Some(updates) = updates.upgrade() {
+                updates.disable();
+            }
+        });
+        for offer in offers {
+            sink(Event::PasswordUpdate { offer })?;
+        }
+        Ok(())
+    }
+
+    fn answer(&self, reference: &str, save: bool, store: &Store) -> Result<()> {
+        let mut guard = self.0.lock().unwrap();
+        let pending = guard.as_mut().ok_or("密码更新确认已失效")?;
+        let now = Instant::now();
+        let index = pending
+            .iter()
+            .position(|candidate| {
+                candidate.offer.reference == reference
+                    && candidate.expires.is_some_and(|expires| now < expires)
+            })
+            .ok_or("密码更新确认已失效")?;
+        let candidate = pending.remove(index);
+        if save {
+            store.replace_saved_password(candidate.record, candidate.value)?;
+        }
+        Ok(())
+    }
 }
 
 struct Decision {
@@ -127,7 +229,8 @@ impl Sessions {
         self: &Arc<Self>,
         id: String,
         mut connection: Connection,
-        secret: Option<Zeroizing<String>>,
+        credential: Credential,
+        allow_password_updates: bool,
         size: Size,
         highlight: bool,
         store: Arc<Store>,
@@ -136,7 +239,7 @@ impl Sessions {
         connection.validate()?;
         self.start_session(
             id,
-            SessionKind::Ssh(connection, secret),
+            SessionKind::Ssh(connection, credential, allow_password_updates),
             size,
             highlight,
             store,
@@ -187,6 +290,9 @@ impl Sessions {
         let files = Arc::new(FileChannel::new());
         let file_slots = Arc::new(Semaphore::new(FILE_CHANNELS as usize));
         let secret_request: SecretRequest = Default::default();
+        let passwords = Arc::new(PasswordUpdates(Mutex::new(
+            matches!(&kind, SessionKind::Ssh(_, _, true)).then(Vec::new),
+        )));
         entries.insert(
             id.clone(),
             Session {
@@ -195,6 +301,7 @@ impl Sessions {
                 highlight,
                 decision: decision.clone(),
                 secret: secret_request.clone(),
+                passwords: passwords.clone(),
                 cancelled: cancelled.clone(),
                 finished: finished.clone(),
                 files: files.clone(),
@@ -224,12 +331,13 @@ impl Sessions {
                     )
                     .await
                 }
-                SessionKind::Ssh(connection, secret) => {
+                SessionKind::Ssh(connection, credential, _) => {
                     run_ssh(
                         connection,
-                        secret,
+                        credential,
                         decision,
                         secret_request,
+                        &passwords,
                         files,
                         file_slots,
                         input_rx,
@@ -244,6 +352,7 @@ impl Sessions {
                     .await
                 }
             };
+            passwords.disable();
             let (message, error) = match result {
                 Ok(message) => (message, false),
                 Err(message) => (message, true),
@@ -366,7 +475,7 @@ impl Sessions {
             .map_err(|_| "主机指纹确认已失效".into())
     }
 
-    pub fn answer_secret(&self, id: &str, value: Zeroizing<String>) -> Result<()> {
+    pub fn answer_secret(&self, id: &str, request: u32, value: Zeroizing<String>) -> Result<()> {
         if value.is_empty() || value.len() > 16 * 1024 {
             return Err("凭据长度无效".into());
         }
@@ -377,12 +486,38 @@ impl Sessions {
             .get(id)
             .map(|session| session.secret.clone())
             .ok_or("连接已关闭")?;
-        let send = pending.lock().unwrap().take().ok_or("当前会话未请求凭据")?;
+        let mut pending = pending.lock().unwrap();
+        if pending.sequence != request {
+            return Err("认证请求已结束".into());
+        }
+        let send = pending.pending.take().ok_or("当前会话未请求凭据")?;
         send.send(value).map_err(|_| "认证请求已结束".into())
+    }
+
+    pub fn answer_password_update(
+        &self,
+        id: &str,
+        reference: &str,
+        save: bool,
+        store: &Store,
+    ) -> Result<()> {
+        let entries = self.entries.lock().unwrap();
+        let entry = entries
+            .get(id)
+            .filter(|entry| !entry.cancelled.is_cancelled())
+            .ok_or("连接已关闭")?;
+        entry.passwords.answer(reference, save, store)
+    }
+
+    pub fn discard_password_updates(&self, id: &str) {
+        if let Some(entry) = self.entries.lock().unwrap().get(id) {
+            entry.passwords.disable();
+        }
     }
 
     pub fn close(&self, id: &str) {
         if let Some(session) = self.entries.lock().unwrap().get(id) {
+            session.passwords.disable();
             session.cancelled.cancel();
         }
     }
@@ -453,11 +588,17 @@ struct HostVerifier {
 impl HostVerifier {
     async fn request_secret(&self, connection: &Connection) -> Result<Zeroizing<String>> {
         let (send, receive) = oneshot::channel();
-        *self.secret.lock().unwrap() = Some(send);
+        let request = {
+            let mut requests = self.secret.lock().unwrap();
+            requests.sequence += 1;
+            requests.pending = Some(send);
+            requests.sequence
+        };
         (self.sink)(Event::SecretRequired {
             host: self.host.clone(),
             username: connection.username.clone(),
             key: connection.auth == AuthKind::Key,
+            request,
         })?;
         tokio::select! {
             _ = self.cancelled.cancelled() => Err("连接已关闭".into()),
@@ -515,9 +656,10 @@ type SshChannel = russh::Channel<client::Msg>;
 #[allow(clippy::too_many_arguments)]
 async fn run_ssh(
     connection: Connection,
-    secret: Option<Zeroizing<String>>,
+    credential: Credential,
     decision: Arc<Mutex<Option<Decision>>>,
     secret_request: SecretRequest,
+    passwords: &Arc<PasswordUpdates>,
     files: Arc<FileChannel>,
     file_slots: Arc<Semaphore>,
     input: mpsc::Receiver<Vec<u8>>,
@@ -540,7 +682,7 @@ async fn run_ssh(
     };
     let (handle, channel, _jump) = tokio::select! {
         _ = cancelled.cancelled() => return Ok("连接已关闭".into()),
-        result = timeout(HANDSHAKE_TIMEOUT, connect(&connection, secret, initial_size, host)) =>
+        result = timeout(HANDSHAKE_TIMEOUT, connect(&connection, credential, initial_size, host, passwords)) =>
             result.map_err(|_| "SSH 握手超时".to_string())??,
     };
     let handle = Arc::new(handle);
@@ -573,6 +715,7 @@ async fn run_ssh(
         archive,
         sink,
         cancelled,
+        passwords,
     )
     .await;
     cancelled.cancel();
@@ -597,9 +740,10 @@ async fn run_ssh(
 
 async fn connect(
     connection: &Connection,
-    secret: Option<Zeroizing<String>>,
+    credential: Credential,
     size: Size,
     host: HostVerifier,
+    passwords: &PasswordUpdates,
 ) -> Result<(
     client::Handle<HostVerifier>,
     SshChannel,
@@ -611,7 +755,7 @@ async fn connect(
         ..Default::default()
     });
     let (mut handle, jump) = if let Some(profile) = &connection.jump_profile {
-        let (jump, password) = host
+        let (jump, secret, saved_password) = host
             .store
             .resolve(profile, true)
             .map_err(|error| format!("读取跳板主机：{error}"))?;
@@ -629,9 +773,19 @@ async fn connect(
         )
         .await
         .map_err(|error| format!("跳板 SSH 连接失败：{}", error.0))?;
-        authenticate(&mut proxy, &jump, password, &jump_host)
-            .await
-            .map_err(|error| format!("跳板：{error}"))?;
+        authenticate(
+            &mut proxy,
+            &jump,
+            Credential {
+                secret,
+                saved_password,
+            },
+            &jump_host,
+            passwords,
+            true,
+        )
+        .await
+        .map_err(|error| format!("跳板：{error}"))?;
         let tunnel = proxy
             .channel_open_direct_tcpip(
                 connection.host.as_str(),
@@ -655,7 +809,7 @@ async fn connect(
         .map_err(|error| format!("SSH 连接失败：{}", error.0))?;
         (handle, None)
     };
-    authenticate(&mut handle, connection, secret, &host).await?;
+    authenticate(&mut handle, connection, credential, &host, passwords, false).await?;
     let mut channel = handle
         .channel_open_session()
         .await
@@ -684,9 +838,15 @@ async fn connect(
 async fn authenticate(
     handle: &mut client::Handle<HostVerifier>,
     connection: &Connection,
-    secret: Option<Zeroizing<String>>,
+    credential: Credential,
     verifier: &HostVerifier,
+    passwords: &PasswordUpdates,
+    jump: bool,
 ) -> Result<()> {
+    let Credential {
+        secret,
+        saved_password,
+    } = credential;
     let result = match connection.auth {
         AuthKind::Agent => return authenticate_agent(handle, &connection.username).await,
         AuthKind::Password => {
@@ -704,9 +864,15 @@ async fn authenticate(
                         message: "密码认证失败，请重新输入".into(),
                     })?;
                     let second = verifier.request_secret(connection).await?;
-                    handle
+                    let result = handle
                         .authenticate_password(&connection.username, second.as_str())
-                        .await
+                        .await;
+                    if let (Ok(result), Some(record)) = (&result, saved_password)
+                        && result.success()
+                    {
+                        passwords.stage(record, second, connection.name.clone(), jump);
+                    }
+                    result
                 }
                 result => result,
             }
@@ -865,6 +1031,7 @@ async fn interact(
     archive: logging::Archive,
     sink: &Sink,
     cancelled: &CancellationToken,
+    passwords: &Arc<PasswordUpdates>,
 ) -> Result<String> {
     let (mut reader, writer) = channel.split();
     let write_cancelled = cancelled.child_token();
@@ -934,6 +1101,7 @@ async fn interact(
                     Some(ChannelMsg::Success) if !ready => {
                         ready = true;
                         sink(Event::Connected)?;
+                        passwords.publish(sink)?;
                     }
                     Some(ChannelMsg::Failure) if !ready => break Err("服务器拒绝启动远程 shell".into()),
                     Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
@@ -958,6 +1126,7 @@ async fn interact(
             }
         }
     }.await;
+    passwords.disable();
     stop_writer.cancel();
     if !writer_task.is_finished()
         && timeout(Duration::from_secs(2), &mut writer_task)
@@ -991,7 +1160,10 @@ async fn interact(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::PlatformProtector;
+    use crate::{
+        model::Profile,
+        store::{PlatformProtector, SecretEdit},
+    };
     use russh::{
         Channel, ChannelId,
         keys::{Algorithm, PrivateKey, PublicKey, ssh_key::LineEnding},
@@ -1044,7 +1216,9 @@ mod tests {
             user: &str,
             password: &str,
         ) -> std::result::Result<Auth, Self::Error> {
-            if user == "fixture" && password == "password-fixture" {
+            if (user == "fixture" && password == "password-fixture")
+                || (user == "jump-fixture" && password == "proxy-password-fixture")
+            {
                 self.tx.send(ServerEvent::Password).unwrap();
                 Ok(Auth::Accept)
             } else {
@@ -1265,7 +1439,11 @@ mod tests {
             .start(
                 id.into(),
                 connection,
-                (!secret.is_empty()).then(|| Zeroizing::new(secret.into())),
+                Credential {
+                    secret: (!secret.is_empty()).then(|| Zeroizing::new(secret.into())),
+                    saved_password: None,
+                },
+                false,
                 Size { cols: 80, rows: 24 },
                 true,
                 store.clone(),
@@ -1294,6 +1472,273 @@ mod tests {
                 return String::from_utf8(output).unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn loopback_saved_password_retry_updates_only_the_confirmed_ssh_hop() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(root.path().into(), Box::new(PlatformProtector)).unwrap());
+        let sessions = Arc::new(Sessions::new(store.settings()));
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jump_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target_listener.local_addr().unwrap();
+        let jump_address = jump_listener.local_addr().unwrap();
+        let target_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let jump_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        for (id, address, user, host_key, jump_profile) in [
+            ("jump", jump_address, "jump-fixture", &jump_key, None),
+            (
+                "target",
+                target_address,
+                "fixture",
+                &target_key,
+                Some("jump".into()),
+            ),
+        ] {
+            let connection = Connection {
+                name: id.into(),
+                host: address.ip().to_string(),
+                port: address.port(),
+                username: user.into(),
+                auth: AuthKind::Password,
+                key_path: String::new(),
+                jump_profile,
+            };
+            store
+                .trust_host(
+                    &connection.host_id(),
+                    &host_key
+                        .public_key()
+                        .fingerprint(HashAlg::Sha256)
+                        .to_string(),
+                )
+                .unwrap();
+            store
+                .save_profile(
+                    Profile {
+                        id: id.into(),
+                        group: "fixtures".into(),
+                        connection,
+                    },
+                    SecretEdit::Replace {
+                        value: "old-fixture".into(),
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        let (target_server, _target_events) = run_fixture(
+            target_listener,
+            target_key.public_key().clone(),
+            target_key,
+            None,
+            None,
+        )
+        .await;
+        let (jump_server, _jump_events) = run_fixture(
+            jump_listener,
+            jump_key.public_key().clone(),
+            jump_key,
+            Some(target_address),
+            None,
+        )
+        .await;
+        let connect = |id: &str| {
+            let (connection, secret, saved_password) = store.resolve("target", true).unwrap();
+            let (tx, rx) = mpsc::unbounded_channel();
+            sessions
+                .start(
+                    id.into(),
+                    connection,
+                    Credential {
+                        secret,
+                        saved_password,
+                    },
+                    true,
+                    Size { cols: 80, rows: 24 },
+                    true,
+                    store.clone(),
+                    Arc::new(move |event| tx.send(event).map_err(|_| "fixture ended".into())),
+                )
+                .unwrap();
+            rx
+        };
+        let matches_secret = |id, value| {
+            store
+                .resolve(id, true)
+                .unwrap()
+                .1
+                .is_some_and(|secret| secret.as_str() == value)
+        };
+
+        async fn password(
+            rx: &mut mpsc::UnboundedReceiver<Event>,
+            expected_host: std::net::SocketAddr,
+        ) -> u32 {
+            assert!(matches!(next(rx).await, Event::Warning { .. }));
+            let Event::SecretRequired {
+                host,
+                key: false,
+                request,
+                ..
+            } = next(rx).await
+            else {
+                panic!("retry requires a new password");
+            };
+            assert_eq!(
+                host,
+                format!("[{}]:{}", expected_host.ip(), expected_host.port())
+            );
+            request
+        }
+        let mut failed = connect("failed");
+        let jump_request = password(&mut failed, jump_address).await;
+        sessions
+            .answer_secret(
+                "failed",
+                jump_request,
+                Zeroizing::new("proxy-password-fixture".into()),
+            )
+            .unwrap();
+        let target_request = password(&mut failed, target_address).await;
+        assert!(
+            sessions
+                .answer_secret(
+                    "failed",
+                    jump_request,
+                    Zeroizing::new("proxy-password-fixture".into())
+                )
+                .is_err()
+        );
+        sessions
+            .answer_secret(
+                "failed",
+                target_request,
+                Zeroizing::new("wrong-fixture".into()),
+            )
+            .unwrap();
+        assert!(matches!(
+            next(&mut failed).await,
+            Event::Closed { error: true, .. }
+        ));
+        assert!(matches_secret("jump", "old-fixture"));
+
+        let mut accepted = connect("accepted");
+        let jump_request = password(&mut accepted, jump_address).await;
+        sessions
+            .answer_secret(
+                "accepted",
+                jump_request,
+                Zeroizing::new("proxy-password-fixture".into()),
+            )
+            .unwrap();
+        let target_request = password(&mut accepted, target_address).await;
+        sessions
+            .answer_secret(
+                "accepted",
+                target_request,
+                Zeroizing::new("password-fixture".into()),
+            )
+            .unwrap();
+        let mut connected = false;
+        let mut offers = Vec::new();
+        while offers.len() < 2 {
+            match next(&mut accepted).await {
+                Event::Connected => connected = true,
+                Event::PasswordUpdate { offer } => {
+                    assert!(connected);
+                    offers.push(offer);
+                }
+                Event::Closed { message, .. } => {
+                    panic!("closed before offering password update: {message}")
+                }
+                _ => (),
+            }
+        }
+        assert_eq!((offers[0].jump, offers[0].name.as_str()), (true, "jump"));
+        assert_eq!((offers[1].jump, offers[1].name.as_str()), (false, "target"));
+        assert!(matches_secret("target", "old-fixture"));
+        assert!(
+            sessions
+                .answer_password_update("failed", offers[1].reference, true, &store)
+                .is_err()
+        );
+        sessions
+            .answer_password_update("accepted", offers[0].reference, false, &store)
+            .unwrap();
+        sessions
+            .answer_password_update("accepted", offers[1].reference, true, &store)
+            .unwrap();
+        assert!(
+            sessions
+                .answer_password_update("accepted", offers[0].reference, true, &store)
+                .is_err()
+        );
+        assert!(
+            sessions
+                .answer_password_update("accepted", offers[1].reference, true, &store)
+                .is_err()
+        );
+        assert!(matches_secret("jump", "old-fixture"));
+        assert!(matches_secret("target", "password-fixture"));
+
+        let mut switched = connect("switched");
+        let jump_request = password(&mut switched, jump_address).await;
+        sessions.discard_password_updates("switched");
+        sessions
+            .answer_secret(
+                "switched",
+                jump_request,
+                Zeroizing::new("proxy-password-fixture".into()),
+            )
+            .unwrap();
+        loop {
+            match next(&mut switched).await {
+                Event::Connected => break,
+                Event::Closed { message, .. } => panic!("closed before starting shell: {message}"),
+                _ => (),
+            }
+        }
+        assert!(
+            sessions
+                .answer_password_update("switched", "jump", true, &store)
+                .is_err()
+        );
+        let mut expired = connect("expired");
+        let jump_request = password(&mut expired, jump_address).await;
+        sessions
+            .answer_secret(
+                "expired",
+                jump_request,
+                Zeroizing::new("proxy-password-fixture".into()),
+            )
+            .unwrap();
+        loop {
+            match next(&mut expired).await {
+                Event::PasswordUpdate { offer } => {
+                    assert!(offer.jump);
+                    break;
+                }
+                Event::Closed { message, .. } => {
+                    panic!("closed before offering password update: {message}")
+                }
+                _ => (),
+            }
+        }
+        {
+            let entries = sessions.entries.lock().unwrap();
+            let mut updates = entries.get("expired").unwrap().passwords.0.lock().unwrap();
+            updates.as_mut().unwrap()[0].expires = Some(Instant::now());
+        }
+        assert!(
+            sessions
+                .answer_password_update("expired", "jump", true, &store)
+                .is_err()
+        );
+        assert!(matches_secret("jump", "old-fixture"));
+        sessions.shutdown().await;
+        jump_server.abort();
+        target_server.abort();
     }
 
     #[tokio::test]
@@ -1358,12 +1803,20 @@ mod tests {
         };
         assert_eq!(presented, fingerprint);
         sessions.answer("password", &fingerprint, true).unwrap();
-        assert!(matches!(
-            next(&mut password).await,
-            Event::SecretRequired { key: false, .. }
-        ));
+        let Event::SecretRequired {
+            key: false,
+            request,
+            ..
+        } = next(&mut password).await
+        else {
+            panic!("password request missing")
+        };
         sessions
-            .answer_secret("password", Zeroizing::new("password-fixture".into()))
+            .answer_secret(
+                "password",
+                request,
+                Zeroizing::new("password-fixture".into()),
+            )
             .unwrap();
         assert_eq!(next(&mut server_events).await, ServerEvent::Password);
         assert_eq!(next(&mut server_events).await, ServerEvent::Pty(80, 24));

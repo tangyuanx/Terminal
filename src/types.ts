@@ -25,8 +25,10 @@ export type Settings = {
 };
 export interface Size { cols: number; rows: number }
 export type HostKey = { type: 'hostKey'; host: string; algorithm: string; fingerprint: string };
-export type SecretRequest = { type: 'secretRequired'; host: string; username: string; key: boolean };
+export type SecretRequest = { type: 'secretRequired'; host: string; username: string; key: boolean; request: number };
+export type PasswordOffer = { reference: string; name: string; jump: boolean };
 export type SshEvent = HostKey | SecretRequest | { type: 'connected' } | { type: 'output'; bytes: number[] }
+  | { type: 'passwordUpdate'; offer: PasswordOffer }
   | { type: 'rtt'; milliseconds: number } | { type: 'exit'; code: number }
   | { type: 'warning'; message: string } | { type: 'closed'; message: string; error: boolean };
 

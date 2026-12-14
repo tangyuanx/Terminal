@@ -18,13 +18,16 @@ export interface Bridge {
   ready(hiddenSmoke?: boolean): Promise<void>;
   saveProfile(profile: Profile, secret: SecretEdit, source?: string): Promise<Profile[]>;
   deleteProfile(id: string): Promise<Profile[]>;
+  moveProfile(id: string, from: string, to: string): Promise<boolean>;
   validateRules(rules: Rule[], lines: string[], enabled: boolean): Promise<HighlightSpan[][]>;
   saveSettings(settings: Settings): Promise<void>;
   connect(id: string, target: Target, size: Size, highlight: boolean, callback: (event: SshEvent) => void): Promise<void>;
   write(id: string, bytes: number[]): Promise<void>;
   resize(id: string, size: Size): Promise<void>;
   highlight(id: string, enabled: boolean): Promise<void>;
-  answerSecret(id: string, value: string): Promise<void>;
+  answerSecret(id: string, request: number, value: string): Promise<void>;
+  answerPasswordUpdate(id: string, reference: string, save: boolean): Promise<void>;
+  discardPasswordUpdates(id: string): Promise<void>;
   answer(id: string, fingerprint: string, accept: boolean): Promise<void>;
   files(id: string, request: FileRequest, progress?: (event: TransferProgress) => void): Promise<FileResponse>;
   archivePreview(id: string): Promise<ArchivePreview | null>;
@@ -58,6 +61,7 @@ export const bridge: Bridge = {
   },
   saveProfile: (profile, secret, source) => invoke('save_profile', { profile, secret, source: source ?? null }),
   deleteProfile: id => invoke('delete_profile', { id }),
+  moveProfile: (id, from, to) => invoke('move_profile', { id, from, to }),
   validateRules: (rules, lines, enabled) => invoke('validate_rules', { rules, lines, enabled }),
   saveSettings: settings => invoke('save_settings', { settings }),
   connect: (id, target, size, highlight, callback) => {
@@ -71,7 +75,9 @@ export const bridge: Bridge = {
   write: (id, bytes) => invoke('ssh_input', { id, bytes }),
   resize: (id, size) => invoke('ssh_resize', { id, size }),
   highlight: (id, enabled) => invoke('ssh_highlight', { id, enabled }),
-  answerSecret: (id, value) => invoke('ssh_secret', { id, value }),
+  answerSecret: (id, request, value) => invoke('ssh_secret', { id, request, value }),
+  answerPasswordUpdate: (id, reference, save) => invoke('ssh_password_update', { id, reference, save }),
+  discardPasswordUpdates: id => invoke('ssh_discard_password_updates', { id }),
   answer: (id, fingerprint, accept) => invoke('ssh_answer', { id, fingerprint, accept }),
   files: async (id, request, progress) => {
     const channel = () => new Channel(progress ?? (() => undefined));

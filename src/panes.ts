@@ -1,5 +1,5 @@
 import type { Bridge, FileRequest, TransferProgress } from './bridge';
-import type { HostKey, SecretRequest, Size, SshEvent, Target } from './types';
+import type { HostKey, PasswordOffer, SecretRequest, Size, SshEvent, Target } from './types';
 
 type PaneStatus = 'empty' | 'connecting' | 'connected' | 'closed' | 'error';
 interface PaneSnapshot {
@@ -7,6 +7,7 @@ interface PaneSnapshot {
   target?: Target;
   hostKey?: HostKey;
   secretRequest?: SecretRequest;
+  passwordOffers?: PasswordOffer[];
   message?: string;
   highlight: boolean;
   size?: Size;
@@ -36,6 +37,9 @@ export class Pane {
   private archive?: string;
   private size: Size = { cols: 80, rows: 24 };
   private connecting?: Promise<void>;
+  private selected = false;
+  private passwordUpdatesAllowed = false;
+  private passwordTimer?: ReturnType<typeof setTimeout>;
   private inputQueue: Promise<void> = Promise.resolve();
   private inputCount = 0;
 
@@ -73,12 +77,14 @@ export class Pane {
     this.forgetArchive();
     const id = newId();
     this.attempt = id;
+    this.passwordUpdatesAllowed = true;
     this.archive = id;
     this.output = [];
     this.writer?.('', true);
-    this.update({ target, status: 'connecting', hostKey: undefined, secretRequest: undefined, message: undefined, cwd: undefined, rtt: undefined, exit: undefined, unreadAlert: false, alerts: undefined, filter: false });
+    const { secret, ...reconnectTarget } = target;
+    this.update({ target: reconnectTarget, status: 'connecting', hostKey: undefined, secretRequest: undefined, message: undefined, cwd: undefined, rtt: undefined, exit: undefined, unreadAlert: false, alerts: undefined, filter: false });
     const startSize = { ...this.size };
-    const pending = this.bridge.connect(id, target, startSize, this.state.highlight, event => this.receive(id, event));
+    const pending = this.bridge.connect(id, { ...reconnectTarget, secret }, startSize, this.state.highlight, event => this.receive(id, event));
     this.connecting = pending;
     void pending.then(() => {
       if (this.attempt !== id) return this.bridge.close(id);
@@ -95,6 +101,14 @@ export class Pane {
     switch (event.type) {
       case 'output': this.print(Uint8Array.from(event.bytes)); break;
       case 'connected': this.update({ status: 'connected', message: undefined, hostKey: undefined, secretRequest: undefined }); break;
+      case 'passwordUpdate':
+        if (!this.selected || !this.passwordUpdatesAllowed || this.state.status !== 'connected') {
+          this.discardPasswordUpdates();
+          break;
+        }
+        this.passwordTimer ??= setTimeout(() => this.discardPasswordUpdates(), 60_000);
+        this.update({ passwordOffers: [...(this.state.passwordOffers ?? []), event.offer] });
+        break;
       case 'hostKey': this.update({ hostKey: event, secretRequest: undefined }); break;
       case 'secretRequired': this.update({ secretRequest: event, hostKey: undefined }); break;
       case 'rtt': this.update({ rtt: event.milliseconds }); break;
@@ -102,6 +116,7 @@ export class Pane {
       case 'warning': this.warn(event.message); break;
       case 'closed':
         this.attempt = undefined;
+        this.clearPasswordOffers();
         this.update({ status: event.error ? 'error' : 'closed', message: event.message, hostKey: undefined, secretRequest: undefined });
         break;
     }
@@ -173,7 +188,7 @@ export class Pane {
     const request = this.state.secretRequest;
     if (!id || !request) return;
     try {
-      await this.bridge.answerSecret(id, value);
+      await this.bridge.answerSecret(id, request.request, value);
       if (this.attempt === id && this.state.secretRequest === request) this.update({ secretRequest: undefined, message: undefined });
     } catch (error) { if (this.attempt === id) this.warn(String(error)); }
   }
@@ -181,6 +196,37 @@ export class Pane {
   cancelSecret() {
     this.disconnect();
     this.update({ status: 'closed', secretRequest: undefined, message: '认证已取消' });
+  }
+
+  setSelected(selected: boolean) {
+    this.selected = selected;
+    if (!selected) this.discardPasswordUpdates();
+  }
+
+  private clearPasswordOffers() {
+    clearTimeout(this.passwordTimer);
+    this.passwordTimer = undefined;
+    if (this.state.passwordOffers) this.update({ passwordOffers: undefined });
+  }
+
+  private discardPasswordUpdates() {
+    this.passwordUpdatesAllowed = false;
+    this.clearPasswordOffers();
+    const id = this.attempt;
+    if (id) void (this.connecting ?? Promise.resolve())
+      .then(() => this.bridge.discardPasswordUpdates(id)).catch(() => undefined);
+  }
+
+  async answerPasswordUpdate(offer: PasswordOffer, save: boolean, notify: (message: string) => void) {
+    const id = this.attempt;
+    if (!id || !this.selected || !this.state.passwordOffers?.includes(offer)) return;
+    this.update({ passwordOffers: this.state.passwordOffers.filter(candidate => candidate !== offer) });
+    try {
+      await this.bridge.answerPasswordUpdate(id, offer.reference, save);
+      if (save) notify(`已更新「${offer.name}」的密码`);
+    } catch (error) {
+      if (save) notify(`更新密码失败：${String(error)}`);
+    }
   }
 
   write(text: string, binary = false) {
@@ -225,6 +271,7 @@ export class Pane {
   disconnect() {
     const id = this.attempt;
     this.attempt = undefined;
+    this.clearPasswordOffers();
     if (id) void this.bridge.close(id).catch(() => undefined);
   }
 

@@ -12,7 +12,7 @@ mod updater;
 
 use model::{Connection, Profile, ProfileSummary, Settings};
 use serde::Serialize;
-use ssh::{Event, Sessions, Size};
+use ssh::{Credential, Event, Sessions, Size};
 use std::{
     path::PathBuf,
     sync::{
@@ -75,6 +75,11 @@ fn delete_profile(state: State<'_, AppState>, id: String) -> Result<Vec<ProfileS
 }
 
 #[tauri::command]
+fn move_profile(state: State<'_, AppState>, id: String, from: String, to: String) -> Result<bool> {
+    state.store.move_profile(&id, &from, &to)
+}
+
+#[tauri::command]
 fn validate_rules(
     rules: Vec<model::Rule>,
     lines: Vec<String>,
@@ -104,18 +109,23 @@ fn ssh_start(
     events: Channel<Event>,
 ) -> Result<()> {
     let secret = secret.map(Zeroizing::new);
-    let (connection, secret) = if let Some(id) = saved_id {
-        let (connection, stored) = state
+    let allow_password_updates = saved_id.is_some();
+    let (connection, secret, saved_password) = if let Some(id) = saved_id {
+        let (connection, stored, saved_password) = state
             .store
             .resolve(&id, secret.is_none() && !skip_stored.unwrap_or(false))?;
-        (connection, secret.or(stored))
+        (connection, secret.or(stored), saved_password)
     } else {
-        (connection.ok_or("缺少连接信息")?, secret)
+        (connection.ok_or("缺少连接信息")?, secret, None)
     };
     state.ssh.start(
         id,
         connection,
-        secret,
+        Credential {
+            secret,
+            saved_password,
+        },
+        allow_password_updates,
         size,
         highlight,
         state.store.clone(),
@@ -359,8 +369,25 @@ fn ssh_answer(
     state.ssh.answer(&id, &fingerprint, accept)
 }
 #[tauri::command]
-fn ssh_secret(state: State<'_, AppState>, id: String, value: String) -> Result<()> {
-    state.ssh.answer_secret(&id, Zeroizing::new(value))
+fn ssh_secret(state: State<'_, AppState>, id: String, request: u32, value: String) -> Result<()> {
+    state.ssh.answer_secret(&id, request, Zeroizing::new(value))
+}
+
+#[tauri::command]
+fn ssh_password_update(
+    state: State<'_, AppState>,
+    id: String,
+    reference: String,
+    save: bool,
+) -> Result<()> {
+    state
+        .ssh
+        .answer_password_update(&id, &reference, save, &state.store)
+}
+
+#[tauri::command]
+fn ssh_discard_password_updates(state: State<'_, AppState>, id: String) {
+    state.ssh.discard_password_updates(&id);
 }
 
 #[tauri::command]
@@ -592,6 +619,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             initialize,
             save_profile,
             delete_profile,
+            move_profile,
             save_settings,
             validate_rules,
             ssh_start,
@@ -609,6 +637,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             ssh_highlight,
             ssh_answer,
             ssh_secret,
+            ssh_password_update,
+            ssh_discard_password_updates,
             ssh_close,
             update_snapshot,
             update_check,
