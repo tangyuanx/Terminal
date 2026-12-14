@@ -857,17 +857,22 @@ async fn authenticate(
             let result = handle
                 .authenticate_password(&connection.username, first.as_str())
                 .await;
-            drop(first);
             match result {
                 Ok(result) if !result.success() => {
+                    let saved_first = saved_password.as_ref().map(|_| first);
                     (verifier.sink)(Event::Warning {
                         message: "密码认证失败，请重新输入".into(),
                     })?;
                     let second = verifier.request_secret(connection).await?;
+                    let changed = saved_first
+                        .as_ref()
+                        .is_some_and(|value| value.as_str() != second.as_str());
+                    drop(saved_first);
                     let result = handle
                         .authenticate_password(&connection.username, second.as_str())
                         .await;
                     if let (Ok(result), Some(record)) = (&result, saved_password)
+                        && changed
                         && result.success()
                     {
                         passwords.stage(record, second, connection.name.clone(), jump);
@@ -1188,6 +1193,7 @@ mod tests {
         tunnel: Option<std::net::SocketAddr>,
         files: Option<std::path::PathBuf>,
         streaming: std::collections::HashSet<ChannelId>,
+        retry_attempted: bool,
     }
 
     #[cfg(windows)]
@@ -1216,6 +1222,12 @@ mod tests {
             user: &str,
             password: &str,
         ) -> std::result::Result<Auth, Self::Error> {
+            if user == "same-password-fixture" && password == "password-fixture" {
+                if std::mem::replace(&mut self.retry_attempted, true) {
+                    return Ok(Auth::Accept);
+                }
+                return Ok(Auth::reject());
+            }
             if (user == "fixture" && password == "password-fixture")
                 || (user == "jump-fixture" && password == "proxy-password-fixture")
             {
@@ -1416,6 +1428,7 @@ mod tests {
                     files: files.clone(),
                     channels: HashMap::new(),
                     streaming: Default::default(),
+                    retry_attempted: false,
                 };
                 tokio::spawn(async move {
                     if let Ok(session) = server::run_stream(config, socket, server).await {
@@ -1543,8 +1556,8 @@ mod tests {
             None,
         )
         .await;
-        let connect = |id: &str| {
-            let (connection, secret, saved_password) = store.resolve("target", true).unwrap();
+        let connect = |id: &str, profile: &str| {
+            let (connection, secret, saved_password) = store.resolve(profile, true).unwrap();
             let (tx, rx) = mpsc::unbounded_channel();
             sessions
                 .start(
@@ -1591,7 +1604,7 @@ mod tests {
             );
             request
         }
-        let mut failed = connect("failed");
+        let mut failed = connect("failed", "target");
         let jump_request = password(&mut failed, jump_address).await;
         sessions
             .answer_secret(
@@ -1623,7 +1636,7 @@ mod tests {
         ));
         assert!(matches_secret("jump", "old-fixture"));
 
-        let mut accepted = connect("accepted");
+        let mut accepted = connect("accepted", "target");
         let jump_request = password(&mut accepted, jump_address).await;
         sessions
             .answer_secret(
@@ -1682,7 +1695,7 @@ mod tests {
         assert!(matches_secret("jump", "old-fixture"));
         assert!(matches_secret("target", "password-fixture"));
 
-        let mut switched = connect("switched");
+        let mut switched = connect("switched", "target");
         let jump_request = password(&mut switched, jump_address).await;
         sessions.discard_password_updates("switched");
         sessions
@@ -1704,7 +1717,7 @@ mod tests {
                 .answer_password_update("switched", "jump", true, &store)
                 .is_err()
         );
-        let mut expired = connect("expired");
+        let mut expired = connect("expired", "target");
         let jump_request = password(&mut expired, jump_address).await;
         sessions
             .answer_secret(
@@ -1736,6 +1749,40 @@ mod tests {
                 .is_err()
         );
         assert!(matches_secret("jump", "old-fixture"));
+
+        let mut connection = store.resolve("target", false).unwrap().0;
+        connection.username = "same-password-fixture".into();
+        connection.jump_profile = None;
+        store
+            .save_profile(
+                Profile {
+                    id: "same".into(),
+                    group: "fixtures".into(),
+                    connection,
+                },
+                SecretEdit::Replace {
+                    value: "password-fixture".into(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut same = connect("same", "same");
+        let request = password(&mut same, target_address).await;
+        sessions
+            .answer_secret("same", request, Zeroizing::new("password-fixture".into()))
+            .unwrap();
+        loop {
+            match next(&mut same).await {
+                Event::Connected => break,
+                Event::Closed { message, .. } => panic!("closed before starting shell: {message}"),
+                _ => (),
+            }
+        }
+        let entries = sessions.entries.lock().unwrap();
+        let updates = entries.get("same").unwrap().passwords.0.lock().unwrap();
+        assert!(updates.as_ref().unwrap().is_empty());
+        drop(updates);
+        drop(entries);
         sessions.shutdown().await;
         jump_server.abort();
         target_server.abort();
