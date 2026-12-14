@@ -201,7 +201,10 @@ export function FileDrawer({ pane, header, pinned, open, dropped, location, tran
             </button>
             <span className="sftp-acts">
               {!entry.directory && <IconButton icon="update" label={`下载 ${entry.name}`} onClick={() => download(entry)}/>}
-              <IconButton icon="terminal" label={`插入路径 ${entry.name}`} onClick={() => pane.write("'" + file.replaceAll("'", "'\\''") + "'")}/>
+              <IconButton icon="terminal" label={`插入路径 ${entry.name}`} onClick={() => {
+                pane.write("'" + file.replaceAll("'", "'\\''") + "'");
+                pane.focus();
+              }}/>
               <IconButton icon="copy" label={`复制路径 ${entry.name}`} onClick={() => void bridge.writeClipboard(file).catch(reason => setError(String(reason)))}/>
               <IconButton icon="trash" label={`删除 ${entry.name}`} onClick={() => setConfirm(entry)}/>
             </span>

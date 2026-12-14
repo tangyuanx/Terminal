@@ -554,7 +554,7 @@ test('update notes are safe, scroll separately, and the card closes with the key
   const injection = '<img src=x onerror="document.body.dataset.executed=1">';
   await page.setViewportSize({ width: 310, height: 340 });
   await fixture(page, { releaseNotes: `## 发行标题\n\n说明段落 ${injection}\n\n- ${'g'.repeat(1200)}\n- 第二项\n\n1. [危险链接](javascript:alert(1))\n2. 第二步` });
-  const version = page.getByRole('button', { name: '版本 v0.2.3 与更新' });
+  const version = page.getByRole('button', { name: '版本 v0.2.4 与更新' });
   await version.click();
   const card = page.locator('.update-surface');
   await expect(card.getByRole('button', { name: '关闭更新' })).toBeFocused();
@@ -607,7 +607,7 @@ test('nonmodal update reminder, snooze, transfer cancellation and separate retri
   await details.getByRole('button', { name: '在后台继续下载' }).click();
   await expect(details).toHaveCount(0);
   await page.getByRole('button', { name: '高亮', exact: true }).click();
-  await page.getByRole('button', { name: '版本 v0.2.3 与更新' }).click();
+  await page.getByRole('button', { name: '版本 v0.2.4 与更新' }).click();
   await details.getByRole('button', { name: '取消下载' }).click();
   await expect(details.getByRole('button', { name: '下载更新' })).toBeVisible();
   await page.clock.runFor(300);

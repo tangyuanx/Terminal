@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { DragEvent } from 'react';
 import type { IMarker } from '@xterm/xterm';
 import { Terminal } from '@xterm/xterm';
@@ -11,7 +11,7 @@ import { Icon, IconButton } from './icons';
 import type { Pane } from './panes';
 
 type PaneProps = {
-  pane: Pane; index: number; visible: boolean; active: boolean; fontSize: number;
+  pane: Pane; index: number; visible: boolean; active: boolean; inputBlocked: boolean; fontSize: number;
   adjustFont: (step: number) => void;
   bridge: Bridge; theme: 'light' | 'dark'; multi: boolean; zoomed: boolean; broadcast: boolean;
   zoom: () => void; close: () => void; dragStart: (event: DragEvent) => void;
@@ -83,12 +83,14 @@ export function verifyHiddenTerminal() {
 }
 
 export function TerminalPane(props: PaneProps) {
-  const { pane, index, visible, active, fontSize, bridge } = props;
+  const { pane, index, visible, active, inputBlocked, fontSize, bridge } = props;
   const state = useSyncExternalStore(pane.subscribe, pane.snapshot);
   const terminalHost = useRef<HTMLDivElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const secretInput = useRef<HTMLInputElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
+  const pasteRef = useRef<(() => void) | null>(null);
+  const pasteContext = useRef(0);
   const fitRef = useRef<(() => void) | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
   const callbacks = useRef(props);
@@ -109,6 +111,7 @@ export function TerminalPane(props: PaneProps) {
   const [viewport, setViewport] = useState(0);
   const commandBlocks = useRef<CommandBlock[]>([]);
   const [menu, setMenu] = useState<{ x: number; y: number; selection: string } | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const [alternate, setAlternate] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const credential = active && visible ? state.secretRequest : undefined;
@@ -281,6 +284,9 @@ export function TerminalPane(props: PaneProps) {
         updateReview();
         pendingWrites -= 1;
       });
+    }, () => {
+      const { active, visible, inputBlocked } = callbacks.current;
+      if (active && visible && !inputBlocked && document.hasFocus()) term.focus();
     });
     let keyInput = false;
     const markInput = () => {
@@ -305,11 +311,26 @@ export function TerminalPane(props: PaneProps) {
     const copy = () => {
       if (term.hasSelection()) void bridge.writeClipboard(term.getSelection()).catch(error => pane.warn(String(error)));
     };
+    const invalidatePaste = () => { pasteContext.current += 1; };
+    const textarea = term.textarea!;
+    textarea.addEventListener('blur', invalidatePaste);
+    window.addEventListener('blur', invalidatePaste);
     const paste = () => {
+      const context = pasteContext.current;
+      // The archive ID follows the connection attempt, including local shells.
+      const connection = pane.archiveId();
+      const stillTargeted = () => {
+        const { active, visible, inputBlocked } = callbacks.current;
+        return terminalRef.current === term && pasteContext.current === context
+          && document.hasFocus() && document.activeElement === textarea
+          && active && visible && !inputBlocked && pane.archiveId() === connection;
+      };
+      if (!connection || !stillTargeted()) return;
       void bridge.readClipboard().then(text => {
-        if (text) { markInput(); term.paste(text); }
-      }).catch(error => pane.warn(String(error)));
+        if (text && stillTargeted()) { markInput(); term.paste(text); }
+      }).catch(error => { if (stillTargeted()) pane.warn(String(error)); });
     };
+    pasteRef.current = paste;
     term.attachCustomKeyEventHandler(event => {
       if (event.type !== 'keydown') return true;
       const modified = event.ctrlKey || event.metaKey;
@@ -328,13 +349,19 @@ export function TerminalPane(props: PaneProps) {
       }
       return true;
     });
-    const onMenu = (event: MouseEvent) => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, selection: term.getSelection() }); };
+    const onMenu = (event: MouseEvent) => {
+      event.preventDefault();
+      callbacks.current.select();
+      setMenu({ x: event.clientX, y: event.clientY, selection: term.getSelection() });
+    };
     host.addEventListener('contextmenu', onMenu);
     return () => {
       host.removeEventListener('wheel', wheel, true);
       host.removeEventListener('pointerleave', resetWheel);
       window.removeEventListener('keyup', releaseControl);
       window.removeEventListener('blur', resetWheel);
+      window.removeEventListener('blur', invalidatePaste);
+      textarea.removeEventListener('blur', invalidatePaste);
       host.removeEventListener('contextmenu', onMenu);
       for (const name of ['keydown', 'input', 'compositionend', 'paste']) host.removeEventListener(name, markInput, true);
       observer.disconnect();
@@ -355,6 +382,7 @@ export function TerminalPane(props: PaneProps) {
       host.removeEventListener('mousedown', beginSelection);
       document.removeEventListener('mouseup', endSelection);
       terminalRef.current = null;
+      pasteRef.current = null;
       searchRef.current = null;
       fitRef.current = null;
       term.dispose();
@@ -362,6 +390,34 @@ export function TerminalPane(props: PaneProps) {
   // Terminal ownership follows the pane and survives all layout changes.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pane, bridge, hasTerminal]);
+
+  useLayoutEffect(() => {
+    if (!active || !visible || inputBlocked) {
+      pasteContext.current += 1;
+      setMenu(null);
+    }
+  }, [active, visible, inputBlocked]);
+
+  useEffect(() => {
+    const popup = menuRef.current;
+    if (!menu || !popup) return;
+    const dismissOutside = (event: PointerEvent) => {
+      if (!event.composedPath().includes(popup)) setMenu(null);
+    };
+    const dismissOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (popup.contains(document.activeElement)) pane.focus();
+      setMenu(null);
+    };
+    document.addEventListener('pointerdown', dismissOutside, true);
+    document.addEventListener('keydown', dismissOnEscape, true);
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside, true);
+      document.removeEventListener('keydown', dismissOnEscape, true);
+    };
+  }, [menu, pane]);
 
   useEffect(() => {
     const term = terminalRef.current;
@@ -373,9 +429,9 @@ export function TerminalPane(props: PaneProps) {
   }, [pane, visible, fontSize, props.theme]);
 
   useEffect(() => {
-    if (active && visible && state.status === 'connected' && !searchOpen && !state.hostKey) {
+    if (active && visible && !callbacks.current.inputBlocked && state.status === 'connected' && !searchOpen && !state.hostKey) {
       const focused = document.activeElement;
-      if (focused === document.body || focused instanceof HTMLElement && focused.closest('.terminal-pane')) {
+      if (focused === document.body || focused instanceof HTMLElement && focused.matches('.xterm-helper-textarea')) {
         terminalRef.current?.focus();
       }
     }
@@ -414,7 +470,7 @@ export function TerminalPane(props: PaneProps) {
   };
 
   return <section className={`pane terminal-pane ${index === 0 ? 'tri-first' : ''} ${active ? 'active' : ''}`} hidden={!visible} aria-label={`窗格 ${index + 1}`}
-    onPointerDown={event => { props.select(); if (!(event.target as HTMLElement).closest(".terminal-context")) setMenu(null); }} onFocusCapture={props.select} onDragOver={props.dragOver} onDragLeave={props.dragLeave} onDrop={props.onDrop}>
+    onPointerDown={props.select} onFocusCapture={props.select} onDragOver={props.dragOver} onDragLeave={props.dragLeave} onDrop={props.onDrop}>
     {props.multi && <header className="ph" draggable onDragStart={props.dragStart}>
       <span className={`ph-dot ${state.status === 'connected' ? '' : 'off'}`}/>
       <span className="ph-name">{state.target?.connection.name || '空窗格'}</span>
@@ -497,10 +553,10 @@ export function TerminalPane(props: PaneProps) {
         left: '向左分屏', right: '向右分屏', top: '向上分屏', bottom: '向下分屏', center: '在当前窗格打开',
       }[props.dropZone]}</span></div>}
     </div>
-    {menu && <div className="fly terminal-context" style={{ left: Math.min(menu.x, window.innerWidth - 258), top: Math.min(menu.y, window.innerHeight - 260) }}>
+    {menu && <div ref={menuRef} className="fly terminal-context" style={{ left: Math.min(menu.x, window.innerWidth - 258), top: Math.min(menu.y, window.innerHeight - 260) }}>
       {[
         ['copy', '复制', () => void bridge.writeClipboard(menu.selection).catch(error => pane.warn(String(error)))],
-        ['terminal', '粘贴', () => void bridge.readClipboard().then(text => terminalRef.current?.paste(text)).catch(error => pane.warn(String(error)))],
+        ['terminal', '粘贴', () => pasteRef.current?.()],
         ['sparkle', '添加为高亮规则', () => props.addHighlight(menu.selection.trim())],
         ['pin', '标记当前行', () => {
           const buffer = terminalRef.current?.buffer.active;
@@ -517,14 +573,20 @@ export function TerminalPane(props: PaneProps) {
         ...(getBlock() ? [
           ['copy', '复制命令', () => copy(getBlock()?.command ?? '')],
           ['copy', '复制输出', () => copy(getBlock()?.output ?? '')],
-          ['terminal', '查看命令块', () => setHistory(getBlock()?.id ?? null)],
+          ['terminal', '查看命令块', () => setHistory(getBlock()?.id ?? null), false],
         ] : []),
-        ['folder', '查看会话日志', props.openLog],
-        ['search', '查找', toggleSearch],
+        ['folder', '查看会话日志', props.openLog, false],
+        ['search', '查找', toggleSearch, false],
         ['alert', alertsOnly ? '显示全部输出' : '只看告警', () => setAlertsOnly(!alertsOnly)],
         ['clear', '清空终端', () => { terminalRef.current?.clear(); setRecords([]); setHistory(null); commandBlocks.current = []; setReview([]); setBookmarks([]); pane.recordAlerts(0, 0); }],
-      ].map(([icon, title, run], index) => <button disabled={(index === 0 || index === 2) && !menu.selection.trim()} key={title as string}
-        type="button" className="mi" onClick={() => { setMenu(null); (run as () => void)(); }}><Icon name={icon as string}/>{title as string}</button>)}
+      ].map(([icon, title, run, keepFocus = true], index) => <button disabled={(index === 0 || index === 2) && !menu.selection.trim()} key={title as string}
+        type="button" className="mi" onMouseDown={event => {
+          if (keepFocus && event.button === 0) event.preventDefault();
+        }} onClick={() => {
+          setMenu(null);
+          if (keepFocus) pane.focus();
+          (run as () => void)();
+        }}><Icon name={icon as string}/>{title as string}</button>)}
     </div>}
     {state.message && <div className={`pane-message ${state.status === 'error' ? 'error' : ''}`} role="status"><Icon name="alert"/><span>{state.message}</span>
       {['error', 'closed'].includes(state.status) && <button className="btn sm" onClick={props.reconnect}>重新连接 <kbd>Enter</kbd></button>}</div>}

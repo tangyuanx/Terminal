@@ -589,6 +589,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
       return;
     }
     if (event.key === 'Escape') {
+      if (document.querySelector('.terminal-context')) return;
       if (palette) setPalette(null);
       else if (menu) setMenu(null);
       else if (log) setLog(null);
@@ -742,6 +743,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
           <Suspense fallback={null}>
             {tabs.flatMap(item => item.panes.map((pane, index) => <TerminalPane key={pane.id} pane={pane} index={index}
               visible={item.id === tab.id && (!item.zoom || index === item.active)} active={item.id === tab.id && index === item.active}
+              inputBlocked={Boolean(modal || palette || log)}
               fontSize={settings.fontSize} adjustFont={adjustFont} theme={resolvedTheme} bridge={bridge}
               multi={item.panes.length > 1} zoomed={Boolean(item.zoom)} broadcast={item.broadcast}
               zoom={zoom} close={() => removePane(pane)} dragStart={event => beginDrag(event, { kind: 'pane', pane })}

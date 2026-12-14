@@ -32,6 +32,7 @@ export class Pane {
   private readonly subscribers = new Set<() => void>();
   private transcript?: () => string;
   private writer?: (bytes: Uint8Array | string, reset?: boolean) => void;
+  private focusTerminal?: () => void;
   private output: (Uint8Array | string)[] = [];
   private attempt?: string;
   private archive?: string;
@@ -56,12 +57,19 @@ export class Pane {
     for (const subscriber of this.subscribers) subscriber();
   }
 
-  attach(writer: NonNullable<Pane['writer']>) {
+  attach(writer: NonNullable<Pane['writer']>, focus: () => void) {
     this.writer = writer;
+    this.focusTerminal = focus;
     for (const bytes of this.output) writer(bytes);
     this.output = [];
-    return () => { if (writer === this.writer) this.writer = undefined; };
+    return () => {
+      if (writer !== this.writer) return;
+      this.writer = undefined;
+      this.focusTerminal = undefined;
+    };
   }
+
+  focus() { this.focusTerminal?.(); }
 
   private print(bytes: Uint8Array | string) {
     if (this.writer) this.writer(bytes);

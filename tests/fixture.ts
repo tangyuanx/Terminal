@@ -8,7 +8,7 @@ const profiles: Profile[] = [
   { id: 'logs', name: '日志节点', group: '开发与测试', host: 'logs.example', username: 'ops', port: 22, auth: 'key', keyPath: '/fixtures/ops', hasSecret: true },
 ];
 const update: UpdateSnapshot = {
-  phase: 'idle', current: '0.2.3', version: null, notes: '', transferred: 0, total: null, error: null,
+  phase: 'idle', current: '0.2.4', version: null, notes: '', transferred: 0, total: null, error: null,
   stage: null, available: true, information: null, releases: 'https://github.com/tangyuanx/Terminal/releases',
 };
 const initial: Bootstrap = {
@@ -28,7 +28,7 @@ const initial: Bootstrap = {
 
 export async function fixture(page: Page, options: {
   hostKey?: boolean; updateFailures?: boolean; unavailable?: boolean; shellOutput?: string; holdSettingsSave?: boolean;
-  stalePassword?: string; releaseNotes?: string;
+  stalePassword?: string; releaseNotes?: string; holdClipboard?: boolean;
 } = {}) {
   await page.addInitScript(({ initial, options }) => {
     if (!localStorage.getItem('terminal.theme')) localStorage.setItem('terminal.theme', JSON.stringify('dark'));
@@ -266,7 +266,12 @@ export async function fixture(page: Page, options: {
             return;
           case 'ssh_close': conversations.delete(params.id); return;
           case 'ssh_highlight': case 'ssh_resize': return;
-          case 'clipboard_read': return clipboard;
+          case 'clipboard_read':
+            if (!options.holdClipboard) return clipboard;
+            return new Promise<string>((resolve, reject) => Object.assign(fixture, {
+              releaseClipboard: (text = clipboard) => resolve(text),
+              rejectClipboard: () => reject(new Error('fixture clipboard unavailable')),
+            }));
           case 'clipboard_write': clipboard = params.text; return;
           case 'update_snapshot': return structuredClone(update);
           case 'update_check':
