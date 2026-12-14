@@ -524,10 +524,10 @@ fn desktop_ready(
         }
         std::fs::write(
             root.join("webview-ready"),
-            b"Terminal hidden native WebView initialized\n",
+            b"Terminal hidden native WebView initialized and xterm DOM fit verified\n",
         )
         .map_err(|e| e.to_string())?;
-        eprintln!("Terminal hidden native WebView initialized");
+        eprintln!("Terminal hidden native WebView initialized and xterm DOM fit verified");
         app.exit(0);
     }
     Ok(())

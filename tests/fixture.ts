@@ -8,7 +8,7 @@ const profiles: Profile[] = [
   { id: 'logs', name: '日志节点', group: '开发与测试', host: 'logs.example', username: 'ops', port: 22, auth: 'key', keyPath: '/fixtures/ops', hasSecret: true },
 ];
 const update: UpdateSnapshot = {
-  phase: 'idle', current: '0.2.2', version: null, notes: '', transferred: 0, total: null, error: null,
+  phase: 'idle', current: '0.2.3', version: null, notes: '', transferred: 0, total: null, error: null,
   stage: null, available: true, information: null, releases: 'https://github.com/tangyuanx/Terminal/releases',
 };
 const initial: Bootstrap = {
@@ -28,13 +28,13 @@ const initial: Bootstrap = {
 
 export async function fixture(page: Page, options: {
   hostKey?: boolean; updateFailures?: boolean; unavailable?: boolean; shellOutput?: string; holdSettingsSave?: boolean;
-  stalePassword?: string;
+  stalePassword?: string; releaseNotes?: string;
 } = {}) {
   await page.addInitScript(({ initial, options }) => {
     if (!localStorage.getItem('terminal.theme')) localStorage.setItem('terminal.theme', JSON.stringify('dark'));
     const state = structuredClone(initial);
     const savedSettings = localStorage.getItem('fixture.settings');
-    if (savedSettings) state.settings = JSON.parse(savedSettings);
+    if (savedSettings) state.settings = { ...state.settings, ...JSON.parse(savedSettings) };
     const savedProfiles = localStorage.getItem('fixture.profiles');
     if (savedProfiles) state.profiles = JSON.parse(savedProfiles);
     const storeProfiles = () => localStorage.setItem('fixture.profiles', JSON.stringify(state.profiles));
@@ -272,7 +272,7 @@ export async function fixture(page: Page, options: {
           case 'update_check':
             Object.assign(update, {
               version: '0.3.0',
-              notes: '• 新增会话标签和四分屏，可独立重连各窗格。\n• 改进 SSH 主机指纹确认与连接状态反馈。\n• 优化 ANSI 高亮和会话日志滚动。',
+              notes: options.releaseNotes ?? '## Terminal v0.3.0\n\n本次更新改进终端工作区。\n\n- 新增会话标签和四分屏，可独立重连各窗格。\n- 改进 SSH 主机指纹确认与连接状态反馈。\n- 优化 ANSI 高亮和会话日志滚动。',
             });
             return transition('available');
           case 'update_download': {

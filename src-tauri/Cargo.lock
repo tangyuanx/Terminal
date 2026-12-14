@@ -4698,7 +4698,7 @@ dependencies = [
 
 [[package]]
 name = "terminal"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "arboard",
  "atomic-write-file",

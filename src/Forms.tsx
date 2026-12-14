@@ -194,7 +194,6 @@ export function SettingsForm({ settings, bridge, close, saveSettings, theme, cha
   const [section, setSection] = useState<Section>(initialSection ?? 'highlight');
   const [recording, setRecording] = useState('');
   const [snippet, setSnippet] = useState<Snippet>({ name: '', text: '' });
-  const [updateInfo, setUpdateInfo] = useState(update);
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
       if (recording) {
@@ -379,12 +378,9 @@ export function SettingsForm({ settings, bridge, close, saveSettings, theme, cha
         {recording === id ? '请按组合键' : bindings[id] ?? standard}</button>
     </div>)}</div>}
     {section === 'about' && <>
-      <div className="card"><Icon name="terminal"/><span className="ct"><b>Terminal</b><small>v{updateInfo.current}</small></span>
-        <button type="button" className="btn" onClick={() => void bridge.checkUpdate(true).then(setUpdateInfo).catch(reason => setError(String(reason)))}>检查更新</button>
-        <button type="button" className="btn" onClick={showUpdate}>更新详情</button>
-        <button type="button" className="btn" onClick={() => void bridge.openReleases().catch(reason => setError(String(reason)))}>发布页面</button>
+      <div className="card"><Icon name="terminal"/><span className="ct"><b>Terminal</b><small>v{update.current}</small></span>
+        <button type="button" className="btn" onClick={showUpdate}>检查更新</button>
       </div>
-      <p className="note" role="status">{updateInfo.information || updateInfo.error || (updateInfo.version ? `发现 v${updateInfo.version}` : '暂无更新')}</p>
     </>}
     {error && <p className="error" role="alert">{error}</p>}
     <div className="button-row"><button className="btn" type="button" onClick={close}>关闭</button>

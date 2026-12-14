@@ -29,6 +29,59 @@ type PaneProps = {
 const wheelPixelsPerStep = 50;
 const wheelGestureTimeout = 250;
 
+const terminalFont = '"Cascadia Mono", "Cascadia Code", "JetBrains Mono", "SF Mono", Menlo, Consolas, "PingFang SC", monospace';
+const terminalLineHeight = 1.38;
+
+function fitTerminal(term: Terminal, fit: FitAddon, content: HTMLElement) {
+  const box = content.getBoundingClientRect();
+  if (!box.width || !box.height) return false;
+  const size = fit.proposeDimensions();
+  const row = content.querySelector('.xterm-rows > div');
+  const rowHeight = row?.getBoundingClientRect().height;
+  if (!size || !rowHeight) return false;
+  // xterm rounds the screen to CSS pixels before distributing its height
+  // across rows. Recover the cell's device-pixel height from a live row.
+  const dpr = window.devicePixelRatio;
+  const cellHeight = Math.round(rowHeight * dpr) / dpr || rowHeight;
+  const rows = Math.max(1, Math.floor((box.height - 4) / cellHeight));
+  if (term.cols !== size.cols || term.rows !== rows) term.resize(size.cols, rows);
+  return true;
+}
+
+// Runs only inside Tauri's isolated hidden startup mode.
+export function verifyHiddenTerminal() {
+  const shell = document.createElement('div');
+  shell.className = 'term';
+  shell.style.cssText = 'position:absolute; width:601px; height:307px; visibility:hidden';
+  const host = document.createElement('div');
+  host.className = 'terminal-host';
+  const content = document.createElement('div');
+  content.className = 'terminal-content';
+  host.append(content);
+  shell.append(host);
+  document.body.append(shell);
+  const terminal = new Terminal({ fontFamily: terminalFont, lineHeight: terminalLineHeight });
+  const fit = new FitAddon();
+  terminal.loadAddon(fit);
+  try {
+    terminal.open(content);
+    for (const size of [10, 13, 24]) {
+      terminal.options.fontSize = size;
+      if (!fitTerminal(terminal, fit, content)) throw new Error(`后台终端无法测量字号 ${size}`);
+      const screen = content.querySelector('.xterm-screen')!.getBoundingClientRect();
+      const viewport = content.querySelector('.xterm-viewport')!.getBoundingClientRect();
+      const row = content.querySelector('.xterm-rows > div:last-child')!.getBoundingClientRect();
+      const space = viewport.bottom - row.bottom;
+      if (!row.height || row.bottom > screen.bottom + 1 / 64 || space < 0 || space >= row.height + 5) {
+        throw new Error(`后台终端字号 ${size} 行框越界: ${row.bottom}/${screen.bottom}/${viewport.bottom}`);
+      }
+    }
+  } finally {
+    terminal.dispose();
+    shell.remove();
+  }
+}
+
 export function TerminalPane(props: PaneProps) {
   const { pane, index, visible, active, fontSize, bridge } = props;
   const state = useSyncExternalStore(pane.subscribe, pane.snapshot);
@@ -76,9 +129,10 @@ export function TerminalPane(props: PaneProps) {
   useEffect(() => {
     const host = terminalHost.current;
     if (!hasTerminal || !host) return;
+    const content = host.querySelector<HTMLElement>('.terminal-content')!;
     const term = new Terminal({
-      fontFamily: '"Cascadia Mono", "Cascadia Code", "JetBrains Mono", "SF Mono", Menlo, Consolas, "PingFang SC", monospace',
-      allowProposedApi: true, fontSize: callbacks.current.fontSize, lineHeight: 1.38, cursorStyle: 'block', cursorBlink: true,
+      fontFamily: terminalFont,
+      allowProposedApi: true, fontSize: callbacks.current.fontSize, lineHeight: terminalLineHeight, cursorStyle: 'block', cursorBlink: true,
       macOptionIsMeta: true, scrollback: 7000, drawBoldTextInBrightColors: false,
       theme: palette(callbacks.current.theme),
     });
@@ -86,7 +140,7 @@ export function TerminalPane(props: PaneProps) {
     const search = new SearchAddon();
     term.loadAddon(fit);
     term.loadAddon(search);
-    term.open(host);
+    term.open(content);
     let wheelRemainder = 0;
     let wheelMode = -1;
     let lastWheelTime = 0;
@@ -199,18 +253,21 @@ export function TerminalPane(props: PaneProps) {
     });
     terminalRef.current = term;
     searchRef.current = search;
-    let paint = 0;
+    let frame = 0;
     const fitPane = () => {
-      if (!callbacks.current.visible || !host.clientWidth || !host.clientHeight) return;
-      fit.fit();
+      cancelAnimationFrame(frame);
+      frame = 0;
+      if (!callbacks.current.visible || !fitTerminal(term, fit, content)) return;
       pane.resize({ cols: term.cols, rows: term.rows });
-      cancelAnimationFrame(paint);
-      paint = requestAnimationFrame(() => term.refresh(0, term.rows - 1));
+      term.refresh(0, term.rows - 1);
+    };
+    const scheduleFit = () => {
+      if (!frame) frame = requestAnimationFrame(fitPane);
     };
     fitRef.current = fitPane;
-    const observer = new ResizeObserver(fitPane);
-    observer.observe(host);
-    fitPane();
+    const observer = new ResizeObserver(scheduleFit);
+    observer.observe(content);
+    window.addEventListener('resize', scheduleFit);
     let pendingWrites = 0;
     const detach = pane.attach((bytes, reset) => {
       if (!reset && !bytes.length) return;
@@ -281,7 +338,8 @@ export function TerminalPane(props: PaneProps) {
       host.removeEventListener('contextmenu', onMenu);
       for (const name of ['keydown', 'input', 'compositionend', 'paste']) host.removeEventListener(name, markInput, true);
       observer.disconnect();
-      cancelAnimationFrame(paint);
+      window.removeEventListener('resize', scheduleFit);
+      cancelAnimationFrame(frame);
       detach();
       onData.dispose();
       binary.dispose();
@@ -383,7 +441,7 @@ export function TerminalPane(props: PaneProps) {
         <code>{anchored.command}</code><span className="command-result">{resultLabel(anchored)}</span>
         <IconButton icon="rows" label="查看命令块" onClick={() => setHistory(anchored.id)}/>
       </div>}
-      {hasTerminal && <div ref={terminalHost} className="terminal-host"/>}
+      {hasTerminal && <div ref={terminalHost} className="terminal-host"><div className="terminal-content"/></div>}
       {hasTerminal && !atBottom && <button className="jump-bottom show" onClick={() => terminalRef.current?.scrollToBottom()}>↓ 跟随尾部</button>}
       {!alternate && alertsOnly && <div className={`alert-review ${searchOpen ? 'with-find' : ''}`} ref={reviewRef} aria-label="警告与错误">
         {reviewResults.map((entry, index) => <button type="button" aria-current={index === reviewIndex} className={`review-${entry.level}`} key={entry.line}

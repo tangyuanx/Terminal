@@ -528,34 +528,86 @@ test('OSC 133 blocks from an isolated shell pin, fold and return to live PTY', a
   await expect.poll(async () => (await commands(page, 'ssh_input')).length).toBeGreaterThan(0);
 });
 
+for (const theme of ['dark', 'light']) {
+  test(`update card capture in ${theme}`, async ({ page }) => {
+    await page.addInitScript(theme => localStorage.setItem('terminal.theme', JSON.stringify(theme)), theme);
+    await page.clock.install();
+    await fixture(page, { updateFailures: true });
+    await connect(page);
+    await page.clock.fastForward(25_050);
+    const card = page.locator('.update-surface');
+    const notes = card.getByRole('button', { name: '发行说明' });
+    await expect(notes).toHaveAttribute('aria-expanded', 'false');
+    await shot(page, `${theme}-default`);
+    await notes.click();
+    await expect(card.getByRole('listitem')).toHaveCount(3);
+    await shot(page, `${theme}-expanded`);
+    await notes.click();
+    await card.getByRole('button', { name: '下载更新' }).click();
+    await page.clock.runFor(700);
+    await expect(card.getByRole('progressbar')).toBeVisible();
+    await shot(page, `${theme}-downloading`);
+  });
+}
+
+test('update notes are safe, scroll separately, and the card closes with the keyboard', async ({ page }) => {
+  const injection = '<img src=x onerror="document.body.dataset.executed=1">';
+  await page.setViewportSize({ width: 310, height: 340 });
+  await fixture(page, { releaseNotes: `## 发行标题\n\n说明段落 ${injection}\n\n- ${'g'.repeat(1200)}\n- 第二项\n\n1. [危险链接](javascript:alert(1))\n2. 第二步` });
+  const version = page.getByRole('button', { name: '版本 v0.2.3 与更新' });
+  await version.click();
+  const card = page.locator('.update-surface');
+  await expect(card.getByRole('button', { name: '关闭更新' })).toBeFocused();
+  await card.getByRole('button', { name: '检查更新' }).click();
+  const notes = card.getByRole('button', { name: '发行说明' });
+  await expect(notes).toHaveAttribute('aria-expanded', 'false');
+  await notes.focus();
+  await page.keyboard.press('Enter');
+  const region = card.getByRole('region', { name: '发行说明' });
+  await expect(region.getByRole('heading', { name: '发行标题' })).toBeVisible();
+  await expect(region.getByRole('listitem')).toHaveCount(4);
+  await expect(region).toContainText(injection);
+  await expect(region.locator('img, a, script')).toHaveCount(0);
+  expect(await region.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth)).toBe(true);
+  const primary = card.getByRole('button', { name: '下载更新' });
+  await expect(primary).toBeInViewport({ ratio: 1 });
+  await card.getByRole('button', { name: 'GitHub Releases' }).click();
+  expect(await commands(page, 'open_releases')).toHaveLength(1);
+  await page.keyboard.press('Escape');
+  await expect(card).toHaveCount(0);
+  await expect(version).toBeFocused();
+  await version.press('Enter');
+  await expect(notes).toHaveAttribute('aria-expanded', 'false');
+});
+
 test('nonmodal update reminder, snooze, transfer cancellation and separate retries', async ({ page }) => {
   await page.clock.install();
   await fixture(page, { updateFailures: true });
   await connect(page);
   await page.clock.fastForward(25_050);
-  let card = page.getByRole('complementary', { name: '更新提醒' });
+  const card = page.locator('.update-surface');
   await expect(card).toBeVisible();
-  await shot(page, '09-update-reminder');
+  await expect(card.getByRole('heading', { name: '可用更新' })).toBeVisible();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   expect(await commands(page, 'update_check')).toHaveLength(1);
   await card.getByRole('button', { name: '稍后提醒' }).click();
   await expect(card).toHaveCount(0);
   await expect(page.getByLabel('有可用更新')).toBeVisible();
   await page.clock.fastForward(24 * 60 * 60_000 + 100);
-  card = page.getByRole('complementary', { name: '更新提醒' });
   await expect(card).toBeVisible();
-  await card.getByRole('button', { name: '查看详情' }).click();
-  const details = page.getByRole('complementary', { name: '更新详情' });
-  await expect(details).toContainText('更新内容');
-  await shot(page, '10-update-details');
+  const details = card;
+  const notes = details.getByRole('button', { name: '发行说明' });
+  await expect(notes).toHaveAttribute('aria-expanded', 'false');
+  await notes.click();
+  await expect(details.getByRole('heading', { name: 'Terminal v0.3.0' })).toBeVisible();
   await details.getByRole('button', { name: '下载更新' }).click();
   await page.clock.runFor(500);
   await expect(details.getByRole('progressbar')).toBeVisible();
   await expect(details).toContainText('MB');
-  await details.getByRole('button', { name: '收起下载' }).click();
+  await details.getByRole('button', { name: '在后台继续下载' }).click();
   await expect(details).toHaveCount(0);
   await page.getByRole('button', { name: '高亮', exact: true }).click();
-  await page.getByRole('button', { name: '版本 v0.2.2 与更新' }).click();
+  await page.getByRole('button', { name: '版本 v0.2.3 与更新' }).click();
   await details.getByRole('button', { name: '取消下载' }).click();
   await expect(details.getByRole('button', { name: '下载更新' })).toBeVisible();
   await page.clock.runFor(300);
@@ -565,6 +617,7 @@ test('nonmodal update reminder, snooze, transfer cancellation and separate retri
   await details.getByRole('button', { name: '重试下载' }).click();
   await page.clock.runFor(600);
   await expect(details).toContainText('通过签名校验');
+  await expect(details).toContainText('结束当前终端会话');
   await details.getByRole('button', { name: '退出并安装' }).click();
   await page.clock.runFor(400);
   await expect(details).toContainText('安装程序暂时无法启动');

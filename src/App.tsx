@@ -817,7 +817,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
         onContextMenu={event => { event.preventDefault(); openSettings('highlight'); }}>高亮{activeState.highlight && settings.highlight ? '' : ' 已关'}</button>
       <button className="si" onClick={() => log ? setLog(null) : showLog(activePane)}>{settings.logs.enabled ? '记录中' : '未记录'}</button>
       {activeState.size && <span className="si mono">{activeState.size.cols}×{activeState.size.rows}</span>}
-      <Updates bridge={bridge} initial={initial.update} request={updateRequest}/>
+      <Updates bridge={bridge} initial={initial.update} request={updateRequest} statusVisible={statusVisible}/>
     </div></footer>
     {restore && <div className="restore-bar" role="status">
       <span>已恢复上次工作区</span><button className="btn sm primary" onClick={() => {

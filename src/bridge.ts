@@ -51,6 +51,8 @@ export const bridge: Bridge = {
   windowAction: action => invoke("window_action", { action }),
   ready: async hiddenSmoke => {
     if (hiddenSmoke) {
+      const { verifyHiddenTerminal } = await import('./TerminalPane');
+      verifyHiddenTerminal();
       const sentinel = new Uint8Array([0, 33, 127, 128, 255]);
       const response = new Uint8Array(await invoke<ArrayBuffer>('smoke_binary', sentinel));
       if (response.length !== sentinel.length || !sentinel.every((byte, index) => response[index] === byte)) {
