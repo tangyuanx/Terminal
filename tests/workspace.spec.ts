@@ -632,7 +632,7 @@ test('saved password retry offers a confirmation tied to the live connection', a
 });
 
 test('switching tabs and panes clears password input and pending confirmation', async ({ page }) => {
-  await fixture(page, { stalePassword: 'prod' });
+  await fixture(page, { stalePassword: 'prod', shellOutput: 'fixture ready\r\n' });
   await connect(page, 'API 服务');
   await openSaved(page, '生产网关');
   const input = pane(page, 1).getByLabel('密码', { exact: true });
@@ -653,8 +653,18 @@ test('switching tabs and panes clears password input and pending confirmation', 
   await input.press('Enter');
   const update = page.getByRole('button', { name: '更新密码', exact: true });
   await expect(update).toBeVisible();
+  const offeredConnection = (await commands(page, 'ssh_start')).at(-1)?.params.id;
   await page.getByRole('tab', { name: 'API 服务', exact: true }).click();
-  await page.getByRole('tab', { name: '生产网关', exact: true }).click();
+  await expect.poll(async () => (await commands(page, 'ssh_discard_password_updates')).some(call => call.params.id === offeredConnection)).toBe(true);
+  // Exercise the unread error badge before locating the gateway by its tab name.
+  await page.evaluate(() => (window as any).terminalFixture.sendOutput('ERROR synthetic background output\r\n'));
+  const backgroundTab = page.getByRole('tab', { selected: false });
+  await expect(backgroundTab.locator('.tab-dot')).toHaveCount(1);
+  await expect(backgroundTab).toHaveAccessibleName('生产网关');
+  await expect(backgroundTab).toHaveAccessibleDescription('有错误');
+  const gatewayTab = page.getByRole('tab', { name: '生产网关', exact: true });
+  await gatewayTab.click();
+  await expect(gatewayTab).toHaveAttribute('aria-selected', 'true');
   await expect(update).toHaveCount(0);
   await page.getByRole('button', { name: '关闭 生产网关', exact: true }).click();
 

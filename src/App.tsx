@@ -237,10 +237,13 @@ function TabFace({ tab, active }: { tab: Tab; active: boolean }) {
       return (alert ? 1 : 0) + (disconnected ? 2 : 0);
     },
   );
+  const showAlert = !active && (state & 1) !== 0;
+  const disconnected = (state & 2) !== 0;
   return <><span className="tab-ico"><Icon name="terminal" size={14}/></span>
-    <span className="tab-t">{tab.title}</span>
-    {!active && (state & 1) !== 0 && <span className="tab-dot" aria-label="连接错误"/>}
-    {(state & 2) !== 0 && <span className="tab-off" aria-label="已断开"/>}</>;
+    <span className="tab-t" id={`tab-title-${tab.id}`}>{tab.title}</span>
+    {showAlert && <span className="tab-dot" aria-hidden="true"/>}
+    {disconnected && <span className="tab-off" aria-hidden="true"/>}
+    <span id={`tab-status-${tab.id}`} hidden>{[showAlert && '有错误', disconnected && '已断开'].filter(Boolean).join('，')}</span></>;
 }
 
 function Palette({ mode, left, commands, close, direct }: {
@@ -665,7 +668,9 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
             onFocus={event => event.target.select()} value={renameValue} onChange={event => setRenameValue(event.target.value)}
             onBlur={() => endRename(item.id)}
             onKeyDown={event => { if (event.key === 'Enter') endRename(item.id); if (event.key === 'Escape') setRename(null); }}/>
-          : <button className="tab-face" role="tab" aria-selected={item.id === tab.id && modal?.type !== 'settings'} onClick={() => { setTabId(item.id); if (modal?.type === 'settings') setModal(null); }} onDoubleClick={() => beginRename(item)}>
+          : <button className="tab-face" role="tab" aria-selected={item.id === tab.id && modal?.type !== 'settings'}
+            aria-labelledby={`tab-title-${item.id}`} aria-describedby={`tab-status-${item.id}`}
+            onClick={() => { setTabId(item.id); if (modal?.type === 'settings') setModal(null); }} onDoubleClick={() => beginRename(item)}>
             <TabFace tab={item} active={item.id === tab.id}/>
           </button>}
           <button className="tab-x" aria-label={`关闭 ${item.title}`} onClick={() => closeTabs([item])}><Icon name="close" size={13}/></button>
