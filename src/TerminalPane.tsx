@@ -12,6 +12,7 @@ import type { Pane } from './panes';
 
 type PaneProps = {
   pane: Pane; index: number; visible: boolean; active: boolean; fontSize: number;
+  adjustFont: (step: number) => void;
   bridge: Bridge; theme: 'light' | 'dark'; multi: boolean; zoomed: boolean; broadcast: boolean;
   zoom: () => void; close: () => void; dragStart: (event: DragEvent) => void;
   dropLabel?: string;
@@ -23,6 +24,9 @@ type PaneProps = {
   locatePath: (value: string) => void;
   openLog: () => void;
 };
+
+const wheelPixelsPerStep = 50;
+const wheelGestureTimeout = 250;
 
 export function TerminalPane(props: PaneProps) {
   const { pane, index, visible, active, fontSize, bridge } = props;
@@ -83,6 +87,34 @@ export function TerminalPane(props: PaneProps) {
     term.loadAddon(fit);
     term.loadAddon(search);
     term.open(host);
+    let wheelRemainder = 0;
+    let wheelMode = -1;
+    let lastWheelTime = 0;
+    const resetWheel = () => { wheelRemainder = 0; };
+    const releaseControl = (event: KeyboardEvent) => { if (event.key === 'Control') resetWheel(); };
+    const wheel = (event: WheelEvent) => {
+      if (!event.ctrlKey) { resetWheel(); return; }
+      // Capture before xterm's history, alternate-screen and mouse-reporting handlers.
+      event.preventDefault();
+      event.stopPropagation();
+      const mode = event.deltaMode;
+      const delta = event.deltaY;
+      if (!delta) return;
+      if (mode !== wheelMode || event.timeStamp - lastWheelTime > wheelGestureTimeout
+        || (wheelRemainder && Math.sign(delta) !== Math.sign(wheelRemainder))) resetWheel();
+      wheelMode = mode;
+      lastWheelTime = event.timeStamp;
+      const threshold = mode === WheelEvent.DOM_DELTA_PIXEL ? wheelPixelsPerStep : 1;
+      wheelRemainder += delta;
+      if (Math.abs(wheelRemainder) < threshold) return;
+      // A discrete wheel notch can report many pixels or lines. Count it once.
+      wheelRemainder = Math.abs(delta) >= threshold ? 0 : wheelRemainder % threshold;
+      callbacks.current.adjustFont(-Math.sign(delta));
+    };
+    host.addEventListener('wheel', wheel, { capture: true, passive: false });
+    host.addEventListener('pointerleave', resetWheel);
+    window.addEventListener('keyup', releaseControl);
+    window.addEventListener('blur', resetWheel);
     const cwd = term.parser.registerOscHandler(7, value => {
       try {
         const address = new URL(value);
@@ -242,6 +274,10 @@ export function TerminalPane(props: PaneProps) {
     const onMenu = (event: MouseEvent) => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, selection: term.getSelection() }); };
     host.addEventListener('contextmenu', onMenu);
     return () => {
+      host.removeEventListener('wheel', wheel, true);
+      host.removeEventListener('pointerleave', resetWheel);
+      window.removeEventListener('keyup', releaseControl);
+      window.removeEventListener('blur', resetWheel);
       host.removeEventListener('contextmenu', onMenu);
       for (const name of ['keydown', 'input', 'compositionend', 'paste']) host.removeEventListener(name, markInput, true);
       observer.disconnect();

@@ -187,10 +187,12 @@ impl Store {
             .open(root.join("instance.lock"))?;
         lock.try_lock()
             .map_err(|e| io::Error::other(format!("应用数据目录已被使用：{e}")))?;
+        let mut settings: Settings = read_json(&root.join("settings.json"))?;
+        settings.font_size = settings.font_size.clamp(10, 24);
         let data = StoreData {
             profiles: read_json(&root.join("profiles.json"))?,
             hosts: read_json(&root.join("known-hosts.json"))?,
-            settings: read_json(&root.join("settings.json"))?,
+            settings,
             temporary: HashMap::new(),
         };
         Ok(Self {
@@ -354,9 +356,10 @@ impl Store {
     }
 
     pub fn save_settings(&self, settings: Settings) -> Result<()> {
-        if !(9..=30).contains(&settings.font_size) || !(1..=2048).contains(&settings.logs.rotate_mb)
+        if !(10..=24).contains(&settings.font_size)
+            || !(1..=2048).contains(&settings.logs.rotate_mb)
         {
-            return Err("字号须为 9–30，日志滚动大小须为 1–2048 MB".into());
+            return Err("字号须为 10–24，日志滚动大小须为 1–2048 MB".into());
         }
         if !settings.logs.directory.trim().is_empty()
             && !Path::new(settings.logs.directory.trim()).is_absolute()
@@ -430,6 +433,28 @@ mod tests {
     fn replace(value: &str) -> SecretEdit {
         SecretEdit::Replace {
             value: value.into(),
+        }
+    }
+
+    #[test]
+    fn legacy_font_sizes_are_clamped_when_loading_settings() {
+        for (legacy, clamped) in [(9, 10), (13, 13), (30, 24)] {
+            let root = tempfile::tempdir().unwrap();
+            fs::write(
+                root.path().join("settings.json"),
+                format!(r#"{{"fontSize":{legacy},"highlight":false}}"#),
+            )
+            .unwrap();
+            let store = Store::open(root.path().into(), Box::new(PlatformProtector)).unwrap();
+            let mut settings = store.settings();
+            assert_eq!(settings.font_size, clamped);
+            assert!(!settings.highlight);
+            store.save_settings(settings.clone()).unwrap();
+            for invalid in [9, 25] {
+                settings.font_size = invalid;
+                assert!(store.save_settings(settings.clone()).is_err());
+            }
+            assert_eq!(store.settings().font_size, clamped);
         }
     }
 

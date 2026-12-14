@@ -8,7 +8,7 @@ const profiles: Profile[] = [
   { id: 'logs', name: '日志节点', group: '开发与测试', host: 'logs.example', username: 'ops', port: 22, auth: 'key', keyPath: '/fixtures/ops', hasSecret: true },
 ];
 const update: UpdateSnapshot = {
-  phase: 'idle', current: '0.2.0', version: null, notes: '', transferred: 0, total: null, error: null,
+  phase: 'idle', current: '0.2.1', version: null, notes: '', transferred: 0, total: null, error: null,
   stage: null, available: true, information: null, releases: 'https://github.com/tangyuanx/Terminal/releases',
 };
 const initial: Bootstrap = {
@@ -26,10 +26,14 @@ const initial: Bootstrap = {
   },
 };
 
-export async function fixture(page: Page, options: { hostKey?: boolean; updateFailures?: boolean; unavailable?: boolean; shellOutput?: string } = {}) {
+export async function fixture(page: Page, options: {
+  hostKey?: boolean; updateFailures?: boolean; unavailable?: boolean; shellOutput?: string; holdSettingsSave?: boolean;
+} = {}) {
   await page.addInitScript(({ initial, options }) => {
     if (!localStorage.getItem('terminal.theme')) localStorage.setItem('terminal.theme', JSON.stringify('dark'));
     const state = structuredClone(initial);
+    const savedSettings = localStorage.getItem('fixture.settings');
+    if (savedSettings) state.settings = JSON.parse(savedSettings);
     if (options.unavailable) {
       state.update.available = false;
       state.update.information = '自动更新未启用，缺少签名公钥。可在 GitHub Releases 查看发布。';
@@ -44,7 +48,10 @@ export async function fixture(page: Page, options: { hostKey?: boolean; updateFa
     const uploads = new Map<string, { path: string; progress: number; index: number; total: number; chunks: Uint8Array[] }>();
     const conversations = new Map<string, { event: number; index: number; accepted: boolean; missingPassword?: boolean; host: string; name: string; user: string }>();
     const calls: { cmd: string; params: Record<string, any> }[] = [];
-    const fixture = { calls, update, failDownload: options.updateFailures ? 1 : 0, failInstall: options.updateFailures ? 1 : 0 };
+    let releaseSettingsSave = () => {};
+    const heldSave = options.holdSettingsSave ? new Promise<void>(resolve => { releaseSettingsSave = resolve; }) : undefined;
+    let firstSettingsSave = true;
+    const fixture = { calls, update, releaseSettingsSave, failDownload: options.updateFailures ? 1 : 0, failInstall: options.updateFailures ? 1 : 0 };
     Object.assign(window, { terminalFixture: fixture });
     const emit = (id: string, message: unknown) => {
       const conversation = conversations.get(id);
@@ -172,7 +179,14 @@ export async function fixture(page: Page, options: { hostKey?: boolean; updateFa
           case 'delete_profile':
             state.profiles = state.profiles.filter(item => item.id !== params.id);
             return structuredClone(state.profiles);
-          case 'save_settings': state.settings = structuredClone(params.settings); return;
+          case 'save_settings':
+            if (firstSettingsSave) {
+              firstSettingsSave = false;
+              await heldSave;
+            }
+            state.settings = structuredClone(params.settings);
+            localStorage.setItem('fixture.settings', JSON.stringify(state.settings));
+            return;
           case 'ssh_start': {
             const profile = params.connection ?? state.profiles.find(item => item.id === params.savedId);
             const id = params.id;

@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -55,6 +55,204 @@ async function connect(page: Page, name = '生产网关') {
   await expect(page.getByText('SSH 已连接', { exact: true })).toBeVisible();
   await expect(pane(page, 1).locator('.xterm-screen')).toBeVisible();
 }
+
+const terminalRows = (page: Page, index = 1) => pane(page, index).locator('.xterm-rows');
+const wheelEvent = (target: Locator, deltaY: number, deltaMode = 0) => target.evaluate((element, options) =>
+  !element.dispatchEvent(new WheelEvent('wheel', { ...options, ctrlKey: true, bubbles: true, cancelable: true })),
+{ deltaY, deltaMode });
+
+test('Ctrl+wheel changes the terminal font and blocks browser and xterm wheel actions', async ({ page }) => {
+  await fixture(page, { shellOutput: Array.from({ length: 180 }, (_, index) => `history line ${index}\r\n`).join('') });
+  await connect(page);
+  const terminal = pane(page, 1).locator('.xterm-screen');
+  await expect(terminalRows(page)).toContainText('history line 179');
+  await terminal.hover();
+  await page.evaluate(() => {
+    window.addEventListener('wheel', event => {
+      requestAnimationFrame(() => {
+        document.body.dataset.wheel = [event.isTrusted, event.ctrlKey, event.cancelable, event.defaultPrevented].join(',');
+      });
+    }, { capture: true, passive: true });
+  });
+
+  await page.keyboard.down('Control');
+  await page.mouse.wheel(0, -120);
+  await expect(terminalRows(page)).toHaveCSS('font-size', '14px');
+  await expect(page.locator('body')).toHaveAttribute('data-wheel', 'true,true,true,true');
+  await page.mouse.wheel(0, 120);
+  await expect(terminalRows(page)).toHaveCSS('font-size', '13px');
+  await expect(terminalRows(page)).toContainText('history line 179');
+  await expect(page.getByRole('button', { name: /跟随尾部/ })).toHaveCount(0);
+  await page.keyboard.up('Control');
+
+  await page.mouse.wheel(0, -420);
+  const bottom = page.getByRole('button', { name: /跟随尾部/ });
+  await expect(bottom).toBeVisible();
+  await expect(terminalRows(page)).not.toContainText('history line 179');
+  await expect(terminalRows(page)).toHaveCSS('font-size', '13px');
+  await bottom.click();
+  await expect(terminalRows(page)).toContainText('history line 179');
+
+  await page.evaluate(() => (window as any).terminalFixture.sendOutput('\x1b[?1000h\x1b[?1006h'));
+  await expect(pane(page, 1).locator('.xterm')).toHaveClass(/enable-mouse-events/);
+  await terminal.hover();
+  await page.mouse.wheel(0, 120);
+  await expect.poll(async () => (await commands(page, 'ssh_input')).length).toBeGreaterThan(0);
+  const inputCount = (await commands(page, 'ssh_input')).length;
+  await page.keyboard.down('Control');
+  await page.mouse.wheel(0, -120);
+  await expect(terminalRows(page)).toHaveCSS('font-size', '14px');
+  await page.keyboard.up('Control');
+  expect(await commands(page, 'ssh_input')).toHaveLength(inputCount);
+});
+
+test('Ctrl+wheel handles precise deltas, limits and scrollable UI outside the terminal', async ({ page }) => {
+  await fixture(page, { shellOutput: Array.from({ length: 180 }, (_, index) => `history line ${index}\r\n`).join('') });
+  await connect(page);
+  const terminal = pane(page, 1).locator('.xterm-screen');
+  const size = (px: number) => expect(terminalRows(page)).toHaveCSS('font-size', `${px}px`);
+  expect(await wheelEvent(terminal, -35)).toBe(true);
+  await size(13);
+  expect(await wheelEvent(terminal, 30)).toBe(true);
+  expect(await wheelEvent(terminal, 21)).toBe(true);
+  await size(12);
+  expect(await wheelEvent(terminal, 48)).toBe(true);
+  await size(12);
+  expect(await wheelEvent(terminal, 2)).toBe(true);
+  await size(11);
+  expect(await wheelEvent(terminal, 1000)).toBe(true);
+  await size(10);
+  expect(await wheelEvent(terminal, 1, 2)).toBe(true);
+  await size(10);
+  expect(await wheelEvent(terminal, -3, 1)).toBe(true);
+  await size(11);
+  for (let next = 12; next <= 24; next++) expect(await wheelEvent(terminal, -9, 1)).toBe(true);
+  await size(24);
+  expect(await wheelEvent(terminal, -1, 2)).toBe(true);
+  await size(24);
+
+  await terminal.click();
+  await page.keyboard.press('Control+0');
+  await size(13);
+  await page.keyboard.press('Control+Equal');
+  await size(14);
+  await page.keyboard.press('Control+Minus');
+  await size(13);
+
+  await page.getByRole('button', { name: '主机侧栏' }).click();
+  expect(await wheelEvent(sidebar(page).locator('.sidebar-list'), -120)).toBe(false);
+  await sidebar(page).getByRole('button', { name: '收起抽屉' }).click();
+  await page.keyboard.press('Control+Shift+e');
+  expect(await wheelEvent(files(page), -120)).toBe(false);
+  await files(page).getByRole('button', { name: '收起抽屉' }).click();
+
+  await page.getByRole('button', { name: '记录中' }).click();
+  const log = page.getByRole('dialog', { name: '会话日志预览' });
+  await log.getByRole('button', { name: '当前终端缓冲区' }).click();
+  const preview = log.locator('pre');
+  expect(await wheelEvent(preview, -120)).toBe(false);
+  await preview.hover();
+  await page.mouse.wheel(0, 400);
+  await expect.poll(() => preview.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+  await log.getByRole('button', { name: '关闭日志预览' }).click();
+
+  await page.keyboard.press('Control+,');
+  const settings = page.getByRole('form', { name: '设置' });
+  await settings.getByRole('button', { name: '外观' }).click();
+  const slider = settings.getByRole('slider', { name: '终端字号' });
+  expect(await wheelEvent(slider, -120)).toBe(false);
+  await expect(slider).toHaveValue('13');
+  await expect(slider).toHaveAttribute('min', '10');
+  await expect(slider).toHaveAttribute('max', '24');
+});
+
+test('font changes fit every visible pane, serialize settings writes and survive restart', async ({ page }) => {
+  await fixture(page, { holdSettingsSave: true });
+  await connect(page);
+  await page.getByRole('button', { name: '主机侧栏' }).click();
+  const host = sidebar(page).getByRole('button', { name: /API 服务 deploy/ });
+  const transfer = await page.evaluateHandle(() => new DataTransfer());
+  await host.dispatchEvent('dragstart', { dataTransfer: transfer });
+  const rectangle = (await pane(page, 1).boundingBox())!;
+  await pane(page, 1).dispatchEvent('dragover', { dataTransfer: transfer, clientX: rectangle.x + rectangle.width - 10, clientY: rectangle.y + rectangle.height / 2 });
+  await pane(page, 1).dispatchEvent('drop', { dataTransfer: transfer });
+  await expect(terminalRows(page, 2)).toContainText('api-02');
+  if (await sidebar(page).isVisible()) await sidebar(page).getByRole('button', { name: '收起抽屉' }).click();
+  const [first, second] = (await commands(page, 'ssh_start')).map(({ params }) => params.id);
+  const currentGeometry = async (id: string) => {
+    const resize = (await commands(page, 'ssh_resize')).filter(({ params }) => params.id === id).at(-1);
+    if (resize) return resize.params.size;
+    return (await commands(page, 'ssh_start')).find(({ params }) => params.id === id)?.params.size;
+  };
+  const activeGeometry = page.getByRole('contentinfo').getByText(/^\d+×\d+$/);
+  const assertFits = async (id: string, index: number) => {
+    const geometry = await currentGeometry(id);
+    expect(geometry.cols).toBeGreaterThan(0);
+    expect(geometry.rows).toBeGreaterThan(0);
+    await expect(terminalRows(page, index).locator(':scope > div')).toHaveCount(geometry.rows);
+    return geometry;
+  };
+  await pane(page, 1).locator('.xterm-screen').click();
+  const before = await Promise.all([assertFits(first, 1), assertFits(second, 2)]);
+  await wheelEvent(pane(page, 2).locator('.xterm-screen'), -100);
+  await expect(terminalRows(page, 1)).toHaveCSS('font-size', '14px');
+  await expect(terminalRows(page, 2)).toHaveCSS('font-size', '14px');
+  const after = await Promise.all([assertFits(first, 1), assertFits(second, 2)]);
+  for (const [index, geometry] of after.entries()) {
+    expect(geometry.cols).toBeLessThan(before[index].cols);
+    expect(geometry.rows).toBeLessThan(before[index].rows);
+  }
+  await expect(activeGeometry).toHaveText(`${after[0].cols}×${after[0].rows}`);
+  await pane(page, 2).locator('.xterm-screen').click();
+  await expect(activeGeometry).toHaveText(`${after[1].cols}×${after[1].rows}`);
+  await expect.poll(async () => (await commands(page, 'save_settings')).length).toBe(1);
+
+  await page.keyboard.press('Control+Shift+z');
+  await expect(pane(page, 1)).toHaveCount(0);
+  const hiddenSize = await currentGeometry(first);
+  await wheelEvent(pane(page, 2).locator('.xterm-screen'), -100);
+  await expect(terminalRows(page, 2)).toHaveCSS('font-size', '15px');
+  expect(await currentGeometry(first)).toEqual(hiddenSize);
+  await page.keyboard.press('Control+Shift+z');
+  await expect(terminalRows(page, 1)).toHaveCSS('font-size', '15px');
+  expect((await assertFits(first, 1)).rows).toBeLessThan(hiddenSize.rows);
+
+  await page.keyboard.press('Control+,');
+  const settings = page.getByRole('form', { name: '设置' });
+  await settings.getByRole('button', { name: '会话记录' }).click();
+  await settings.getByRole('switch', { name: '去除颜色控制符' }).click();
+  await settings.getByRole('button', { name: '保存设置' }).click();
+  expect(await commands(page, 'save_settings')).toHaveLength(1);
+  await page.evaluate(() => (window as any).terminalFixture.releaseSettingsSave());
+  await expect(settings).toHaveCount(0);
+  const writes = await commands(page, 'save_settings');
+  expect(writes.length).toBeGreaterThan(1);
+  expect(writes.slice(1).map(call => call.params.settings.fontSize)).toEqual(Array(writes.length - 1).fill(15));
+  expect(writes.at(-1)?.params.settings.logs.stripAnsi).toBe(false);
+
+  await wheelEvent(pane(page, 2).locator('.xterm-screen'), -100);
+  await page.getByRole('button', { name: '关闭窗口' }).click();
+  await expect.poll(async () => (await commands(page, 'window_action')).at(-1)?.params.action).toBe('close');
+  const trace = await page.evaluate(() => (window as any).terminalFixture.calls.map((call: { cmd: string }) => call.cmd));
+  expect(trace.lastIndexOf('save_settings')).toBeLessThan(trace.lastIndexOf('window_action'));
+  await page.reload();
+  await expect(terminalRows(page, 1)).toHaveCSS('font-size', '16px');
+  await expect(terminalRows(page, 2)).toHaveCSS('font-size', '16px');
+
+  // Reload inside the same event turn, before the pending font's debounced IPC.
+  await Promise.all([
+    page.waitForEvent('load'),
+    pane(page, 1).locator('.xterm-screen').evaluate(element => {
+      element.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, ctrlKey: true, bubbles: true, cancelable: true }));
+      location.reload();
+    }),
+  ]);
+  await expect(terminalRows(page)).toHaveCSS('font-size', '17px');
+  const restoredSave = (await commands(page, 'save_settings')).at(-1)?.params.settings;
+  expect(restoredSave).toMatchObject({ fontSize: 17, logs: { stripAnsi: false } });
+  await page.evaluate(() => (window as any).terminalFixture.releaseSettingsSave());
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('terminal.pendingFontSize'))).toBeNull();
+});
 
 test('production chrome, drawers, moving live sessions, split resize, zoom and broadcast', async ({ page }) => {
   await fixture(page);
@@ -357,7 +555,7 @@ test('nonmodal update reminder, snooze, transfer cancellation and separate retri
   await details.getByRole('button', { name: '收起下载' }).click();
   await expect(details).toHaveCount(0);
   await page.getByRole('button', { name: '高亮', exact: true }).click();
-  await page.getByRole('button', { name: '版本 v0.2.0 与更新' }).click();
+  await page.getByRole('button', { name: '版本 v0.2.1 与更新' }).click();
   await details.getByRole('button', { name: '取消下载' }).click();
   await expect(details.getByRole('button', { name: '下载更新' })).toBeVisible();
   await page.clock.runFor(300);

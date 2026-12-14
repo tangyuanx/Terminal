@@ -3,6 +3,7 @@ import type { FormEvent, ReactNode } from 'react';
 import type { Bridge, HighlightSpan } from './bridge';
 import { Icon, IconButton } from './icons';
 import { newId } from './panes';
+import { maxFontSize, minFontSize } from './terminalSettings';
 import type { Connection, Profile, Rule, SecretEdit, Settings, UpdateSnapshot } from './types';
 
 export function Dialog({ title, close, children, wide = false }: { title: string; close: () => void; children: ReactNode; wide?: boolean }) {
@@ -116,9 +117,9 @@ const shortcuts = [
 ];
 type Snippet = { name: string; text: string };
 
-export function SettingsForm({ settings, bridge, close, saved, theme, changeTheme, initialSection, statusVisible,
+export function SettingsForm({ settings, bridge, close, saveSettings, theme, changeTheme, initialSection, statusVisible,
   changeStatus, dim, changeDim, restoreEnabled, changeRestore, profiles, editProfile, snippets, changeSnippets, bindings, changeBindings, update, showUpdate }: {
-  settings: Settings; bridge: Bridge; close: () => void; saved: (settings: Settings) => void;
+  settings: Settings; bridge: Bridge; close: () => void; saveSettings: (update: (current: Settings) => Settings) => Promise<void>;
   theme: Theme; changeTheme: (value: Theme) => void; initialSection?: Section;
   statusVisible: boolean; changeStatus: (value: boolean) => void;
   dim: boolean; changeDim: (value: boolean) => void; restoreEnabled: boolean; changeRestore: (value: boolean) => void;
@@ -127,7 +128,8 @@ export function SettingsForm({ settings, bridge, close, saved, theme, changeThem
   bindings: Record<string, string>; changeBindings: (values: Record<string, string>) => void;
   update: UpdateSnapshot; showUpdate: () => void;
 }) {
-  const [draft, setDraft] = useState(() => structuredClone(settings));
+  const original = useRef(settings).current;
+  const [draft, setDraft] = useState(original);
   const [section, setSection] = useState<Section>(initialSection ?? 'highlight');
   const [recording, setRecording] = useState('');
   const [snippet, setSnippet] = useState<Snippet>({ name: '', text: '' });
@@ -195,7 +197,14 @@ export function SettingsForm({ settings, bridge, close, saved, theme, changeThem
     if (busy) return;
     setBusy(true);
     setError('');
-    void bridge.saveSettings(draft).then(() => saved(draft)).catch(reason => setError(String(reason))).finally(() => setBusy(false));
+    const logChanges = Object.fromEntries(Object.entries(draft.logs)
+      .filter(([key, value]) => original.logs[key as keyof Settings['logs']] !== value));
+    void saveSettings(current => ({
+      fontSize: draft.fontSize === original.fontSize ? current.fontSize : draft.fontSize,
+      highlight: draft.highlight === original.highlight ? current.highlight : draft.highlight,
+      rules: draft.rules === original.rules ? current.rules : draft.rules,
+      logs: { ...current.logs, ...logChanges },
+    })).then(close).catch(reason => setError(String(reason))).finally(() => setBusy(false));
   };
 
   return <form className="settings-page settings" aria-label="设置" onSubmit={save}>
@@ -215,7 +224,7 @@ export function SettingsForm({ settings, bridge, close, saved, theme, changeThem
       </button>)}</div>
       <h2 className="sec-t">文本</h2>
       <SettingsCard icon="terminal" title="字号" detail="终端与日志的显示字号">
-        <input aria-label="终端字号" type="range" min={Math.min(11, settings.fontSize)} max={Math.max(16, settings.fontSize)}
+        <input aria-label="终端字号" type="range" min={minFontSize} max={maxFontSize}
           value={draft.fontSize} onChange={event => setDraft({ ...draft, fontSize: Number(event.target.value) })}/>
         <span className="mono">{draft.fontSize}px</span>
       </SettingsCard>

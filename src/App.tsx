@@ -9,6 +9,7 @@ import type { Layout, Tab } from './panes';
 import type { Bootstrap, Profile, Target } from './types';
 import { FileDrawer, saveDownload } from './FileDrawer';
 import { Updates } from './Updates';
+import { useTerminalSettings } from './terminalSettings';
 
 const TerminalPane = lazy(() => import('./TerminalPane').then(module => ({ default: module.TerminalPane })));
 
@@ -229,7 +230,6 @@ function Palette({ mode, left, commands, close, direct }: {
 
 export function Workspace({ initial }: { initial: Bootstrap }) {
   const [profiles, setProfiles] = useState(initial.profiles);
-  const [settings, setSettings] = useState(initial.settings);
   const [tabs, setTabs] = useState<Tab[]>(() => {
     const restored = restoreTabs(initial.profiles);
     return restored.length ? restored : [makeTab(bridge, '工作区')];
@@ -251,6 +251,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
   const [renameValue, setRenameValue] = useState('');
   const [formError, setFormError] = useState('');
   const [message, setMessage] = useState('');
+  const { settings, save: saveSettings, adjustFont, flush: flushSettings } = useTerminalSettings(initial.settings, setMessage);
   const [saved, setSaved] = useState<SavedLayout[]>(() => preference<(SavedLayout | LegacyWorkspace)[]>('workspaces', [])
     .map(item => 'targets' in item ? item : { ...item, targets: item.profiles.map(id => id ? { profile: id } : null) }));
   const [log, setLog] = useState<{ title: string; text: string; id?: string; archive?: ArchivePreview; view: 'archive' | 'buffer'; loading?: boolean; error?: string } | null>(null);
@@ -356,8 +357,10 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
   const createRule = (text: string) => {
     const pattern = text.trim().slice(0, 128).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     if (!pattern || settings.rules.length >= 64) return;
-    const next = { ...settings, rules: [...settings.rules, { enabled: true, pattern, regex: true, color: '#6ab7e8', scope: 'word' as const }] };
-    void bridge.saveSettings(next).then(() => { setSettings(next); setMessage('已添加高亮规则'); }).catch(reason => setMessage(String(reason)));
+    void saveSettings(current => {
+      if (current.rules.length >= 64) throw new Error('最多可保存 64 条高亮规则');
+      return { ...current, rules: [...current.rules, { enabled: true, pattern, regex: true, color: '#6ab7e8', scope: 'word' }] };
+    }).then(() => setMessage('已添加高亮规则')).catch(reason => setMessage(String(reason)));
   };
   const toggleDrawer = (kind: Drawer) => setDrawer(value => value === kind ? null : kind);
   const beginRename = (item: Tab) => { setRenameValue(item.title); setRename(item.id); setMenu(null); };
@@ -475,6 +478,14 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     ];
     const action = shortcuts.find(([id, standard]) => (keys[id] ?? standard) === combination)?.[2];
     if (action) { event.preventDefault(); event.stopPropagation(); action(); return; }
+    const fontStep = event.key === '=' || event.key === '+' ? 1 : event.key === '-' ? -1 : event.key === '0' ? 'reset' : undefined;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && (!event.shiftKey || event.key === '+')
+      && fontStep !== undefined && event.target instanceof HTMLElement && event.target.closest('.terminal-host')) {
+      event.preventDefault();
+      event.stopPropagation();
+      adjustFont(fontStep);
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && /^Digit[1-6]$/.test(event.code)) {
       const profile = profiles[Number(event.code.at(-1)) - 1];
       if (profile) { event.preventDefault(); event.stopPropagation(); newTab(profileTarget(profile)); }
@@ -585,7 +596,10 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
         if (event.button === 0) void bridge.windowAction(event.detail === 2 ? 'maximize' : 'drag').catch(reason => setMessage(String(reason)));
       }}/>
       <div className="caption">{(['minimize', 'maximize', 'close'] as const).map((action, index) => <button className={`cap-btn ${action}`} key={action}
-        aria-label={['最小化窗口', '最大化或还原窗口', '关闭窗口'][index]} onClick={() => void bridge.windowAction(action).catch(reason => setMessage(String(reason)))}>
+        aria-label={['最小化窗口', '最大化或还原窗口', '关闭窗口'][index]} onClick={() => {
+          const ready = action === 'close' ? flushSettings() : Promise.resolve();
+          void ready.then(() => bridge.windowAction(action)).catch(reason => setMessage(String(reason)));
+        }}>
         <Icon name={action} size={13}/>
       </button>)}</div>
       <div className="tab-drop-hint">松开以打开独立标签页</div>
@@ -628,7 +642,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
           <Suspense fallback={null}>
             {tabs.flatMap(item => item.panes.map((pane, index) => <TerminalPane key={pane.id} pane={pane} index={index}
               visible={item.id === tab.id && (!item.zoom || index === item.active)} active={item.id === tab.id && index === item.active}
-              fontSize={settings.fontSize - (item.panes.length > 1 ? 1 : 0)} theme={resolvedTheme} bridge={bridge}
+              fontSize={settings.fontSize} adjustFont={adjustFont} theme={resolvedTheme} bridge={bridge}
               multi={item.panes.length > 1} zoomed={Boolean(item.zoom)} broadcast={item.broadcast}
               zoom={zoom} close={() => removePane(pane)} dragStart={event => beginDrag(event, { kind: 'pane', pane })}
               dropLabel={typeof drop === 'object' && drop?.pane === pane.id
@@ -737,7 +751,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     {palette && <Palette key={palette} mode={palette} left={Math.min(addButton.current?.offsetLeft ?? 8, window.innerWidth - 340)}
       commands={palette === 'connect' ? commandList.filter(item => item.icon === 'server' || item.icon === 'bolt' || localCommands.includes(item)) : commandList}
       close={() => setPalette(null)} direct={newTab}/>}
-    {modal?.type === 'settings' && <SettingsForm settings={settings} bridge={bridge} close={() => setModal(null)} saved={next => { setSettings(next); setModal(null); }}
+    {modal?.type === 'settings' && <SettingsForm settings={settings} bridge={bridge} close={() => setModal(null)} saveSettings={saveSettings}
       initialSection={modal.section} dim={dim} changeDim={setDim} restoreEnabled={restoreEnabled} changeRestore={setRestoreEnabled} showUpdate={showUpdate} theme={theme} changeTheme={setTheme} statusVisible={statusVisible} changeStatus={setStatusVisible}
       profiles={profiles} editProfile={profile => setModal({ type: profile ? 'edit' : 'save', profile })}
       snippets={snippets} changeSnippets={setSnippets} bindings={keys} changeBindings={setKeys} update={initial.update}/>}
