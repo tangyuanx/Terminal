@@ -8,7 +8,7 @@ const profiles: Profile[] = [
   { id: 'logs', name: '日志节点', group: '开发与测试', host: 'logs.example', username: 'ops', port: 22, auth: 'key', keyPath: '/fixtures/ops', hasSecret: true },
 ];
 const update: UpdateSnapshot = {
-  phase: 'idle', current: '0.2.4', version: null, notes: '', transferred: 0, total: null, error: null,
+  phase: 'idle', current: '0.2.5', version: null, notes: '', transferred: 0, total: null, error: null,
   stage: null, available: true, information: null, releases: 'https://github.com/tangyuanx/Terminal/releases',
 };
 const initial: Bootstrap = {
@@ -28,7 +28,7 @@ const initial: Bootstrap = {
 
 export async function fixture(page: Page, options: {
   hostKey?: boolean; updateFailures?: boolean; unavailable?: boolean; shellOutput?: string; holdSettingsSave?: boolean;
-  stalePassword?: string; releaseNotes?: string; holdClipboard?: boolean;
+  stalePassword?: string; releaseNotes?: string; holdClipboard?: boolean; profiles?: Profile[];
 } = {}) {
   await page.addInitScript(({ initial, options }) => {
     if (!localStorage.getItem('terminal.theme')) localStorage.setItem('terminal.theme', JSON.stringify('dark'));
@@ -37,6 +37,7 @@ export async function fixture(page: Page, options: {
     if (savedSettings) state.settings = { ...state.settings, ...JSON.parse(savedSettings) };
     const savedProfiles = localStorage.getItem('fixture.profiles');
     if (savedProfiles) state.profiles = JSON.parse(savedProfiles);
+    else if (options.profiles) state.profiles = options.profiles;
     const storeProfiles = () => localStorage.setItem('fixture.profiles', JSON.stringify(state.profiles));
     if (options.unavailable) {
       state.update.available = false;

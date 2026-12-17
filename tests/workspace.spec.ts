@@ -3,6 +3,7 @@ import type { Locator, Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { Profile } from '../src/types';
 import { fixture } from './fixture';
 
 const pane = (page: Page, index: number) => page.getByRole('region', { name: `窗格 ${index}`, exact: true });
@@ -554,7 +555,7 @@ test('update notes are safe, scroll separately, and the card closes with the key
   const injection = '<img src=x onerror="document.body.dataset.executed=1">';
   await page.setViewportSize({ width: 310, height: 340 });
   await fixture(page, { releaseNotes: `## 发行标题\n\n说明段落 ${injection}\n\n- ${'g'.repeat(1200)}\n- 第二项\n\n1. [危险链接](javascript:alert(1))\n2. 第二步` });
-  const version = page.getByRole('button', { name: '版本 v0.2.4 与更新' });
+  const version = page.getByRole('button', { name: '版本 v0.2.5 与更新' });
   await version.click();
   const card = page.locator('.update-surface');
   await expect(card.getByRole('button', { name: '关闭更新' })).toBeFocused();
@@ -607,7 +608,7 @@ test('nonmodal update reminder, snooze, transfer cancellation and separate retri
   await details.getByRole('button', { name: '在后台继续下载' }).click();
   await expect(details).toHaveCount(0);
   await page.getByRole('button', { name: '高亮', exact: true }).click();
-  await page.getByRole('button', { name: '版本 v0.2.4 与更新' }).click();
+  await page.getByRole('button', { name: '版本 v0.2.5 与更新' }).click();
   await details.getByRole('button', { name: '取消下载' }).click();
   await expect(details.getByRole('button', { name: '下载更新' })).toBeVisible();
   await page.clock.runFor(300);
@@ -731,6 +732,101 @@ test('switching tabs and panes clears password input and pending confirmation', 
   await pane(page, 1).locator('.ph-name').click();
   await expect(update).toHaveCount(0);
   expect(await commands(page, 'ssh_password_update')).toHaveLength(0);
+});
+
+test('host sidebar renders compact local launchers and themed session cards', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { value: 'Windows' }));
+  await fixture(page);
+  const openHosts = page.getByRole('button', { name: '主机侧栏' });
+  await openHosts.click();
+  const hosts = sidebar(page);
+  await hosts.getByRole('button', { name: '固定抽屉' }).click();
+  await expect(hosts.getByRole('textbox')).toHaveCount(0);
+  const launchers = hosts.getByRole('group', { name: '本地终端' });
+  const powershell = launchers.getByRole('button', { name: 'PowerShell' });
+  const wsl = launchers.getByRole('button', { name: 'WSL' });
+  await expect(powershell).toHaveCSS('height', '30px');
+  const first = (await powershell.boundingBox())!;
+  const second = (await wsl.boundingBox())!;
+  expect(first.y).toBe(second.y);
+  expect(first.x + first.width).toBeLessThan(second.x);
+  await powershell.click();
+  await wsl.click();
+  await expect.poll(async () => (await commands(page, 'local_start')).map(entry => entry.params.shell)).toEqual(['powershell', 'wsl']);
+
+  const group = hosts.getByRole('button', { name: /^生产环境\s+2$/ });
+  const gateway = hosts.getByRole('button', { name: /生产网关 ops/ });
+  const selected = hosts.locator('.profile-wrap.selected');
+  await expect(group.locator('svg')).toHaveCount(1);
+  await gateway.click();
+  await expect(selected).toContainText('生产网关');
+  await expect(group).toHaveCSS('color', 'rgb(143, 201, 239)');
+  await expect(selected).toHaveCSS('background-color', 'rgba(255, 255, 255, 0.09)');
+  await shot(page, 'v025-host-sidebar-dark');
+
+  await page.keyboard.press('Control+,');
+  const settings = page.getByRole('form', { name: '设置' });
+  await settings.getByRole('navigation').getByRole('button', { name: '外观', exact: true }).click();
+  await settings.getByRole('button', { name: '浅色', exact: true }).click();
+  await settings.getByRole('button', { name: '关闭', exact: true }).click();
+  await gateway.click();
+  await expect(group).toHaveCSS('color', 'rgb(0, 90, 168)');
+  await expect(selected).toHaveCSS('background-color', 'rgba(0, 0, 0, 0.08)');
+  await shot(page, 'v025-host-sidebar-light');
+  await gateway.press('Enter');
+  await expect(page.getByText('SSH 已连接', { exact: true })).toBeVisible();
+});
+
+test('host sidebar collapses and expands named and ungrouped sessions across reloads', async ({ page }) => {
+  const profile: Profile = {
+    id: 'production', name: '生产主机', group: '生产', host: 'production.example',
+    username: 'ops', port: 22, auth: 'password', keyPath: '', hasSecret: true,
+  };
+  await fixture(page, { profiles: [
+    profile,
+    { ...profile, id: 'development', name: '开发主机', group: '开发', host: 'development.example' },
+    { ...profile, id: 'ungrouped', name: '独立主机', group: '', host: 'standalone.example' },
+  ] });
+  const openHosts = page.getByRole('button', { name: '主机侧栏' });
+  await openHosts.click();
+  const hosts = sidebar(page);
+  const collapseAll = hosts.getByRole('button', { name: '全部折叠', exact: true });
+  const expandAll = hosts.getByRole('button', { name: '全部展开', exact: true });
+  const workspaces = hosts.getByRole('button', { name: /^工作区\s+0$/ });
+  const groups = hosts.locator('.group-label');
+  const rows = hosts.locator('.profile-row');
+
+  await expect(rows).toHaveCount(3);
+  await hosts.getByRole('button', { name: /^未分组\s+1$/ }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(collapseAll).toBeVisible();
+  await collapseAll.click();
+  await expect(rows).toHaveCount(0);
+  await expect(hosts.locator('.group-label[aria-expanded=false]')).toHaveCount(3);
+  await expect(workspaces).toHaveAttribute('aria-expanded', 'true');
+  await expect(expandAll).toBeVisible();
+
+  await page.reload();
+  await openHosts.click();
+  await expect(expandAll).toBeVisible();
+  await expandAll.press('Enter');
+  await expect(rows).toHaveCount(3);
+  await expect(hosts.locator('.group-label[aria-expanded=true]')).toHaveCount(3);
+  await expect(collapseAll).toBeVisible();
+  await page.reload();
+  await openHosts.click();
+  await expect(rows).toHaveCount(3);
+  await expect(groups).toHaveCount(3);
+  await expect(collapseAll).toBeVisible();
+});
+
+test('an empty host sidebar has local launchers and no group folding control', async ({ page }) => {
+  await fixture(page, { profiles: [] });
+  await page.getByRole('button', { name: '主机侧栏' }).click();
+  const hosts = sidebar(page);
+  await expect(hosts.getByText('还没有保存的会话')).toBeVisible();
+  await expect(hosts.getByRole('group', { name: '本地终端' })).toBeVisible();
+  await expect(hosts.getByRole('button', { name: /^全部(折叠|展开)$/ })).toHaveCount(0);
 });
 
 test('saved group combobox and both group creation entry points', async ({ page }) => {

@@ -63,18 +63,15 @@ function SessionSidebar({
   dropGroup?: string;
   dragOverGroup: (event: DragEvent, group: string) => void;
   dragLeaveGroup: (event: DragEvent, group: string) => void;
-  onDropGroup: (event: DragEvent, group: string) => Promise<boolean>;
+  onDropGroup: (event: DragEvent, group: string) => Promise<void>;
   header: React.ReactNode;
   local: React.ReactNode;
   children: React.ReactNode;
 }) {
-  const [query, setQuery] = useState('');
-  const [filteredCollapsed, setFilteredCollapsed] = useState(new Set<string>());
   const [menu, setMenu] = useState<{ type: 'group' | 'profile'; id: string } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const groups = new Map<string, Profile[]>();
   for (const profile of profiles) {
-    if (!fuzzy(`${profile.name} ${profile.group} ${profile.username}@${profile.host}:${profile.port}`, query)) continue;
     const group = profile.group;
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group)?.push(profile);
@@ -85,16 +82,32 @@ function SessionSidebar({
     document.addEventListener('click', close);
     return () => document.removeEventListener('click', close);
   }, [menu]);
-  const filter = (value: string) => { setQuery(value); setFilteredCollapsed(new Set()); };
+  const groupKeys = [...groups.keys()].map(group => group || '未分组');
+  const allCollapsed = groupKeys.length > 0 && groupKeys.every(key => collapsed.has(key));
+  const toggleAll = () => setCollapsed(previous => {
+    const next = new Set(previous);
+    const expand = groupKeys.every(key => previous.has(key));
+    for (const key of groupKeys) {
+      if (expand) next.delete(key);
+      else next.add(key);
+    }
+    return next;
+  });
   return <>
     {header}
-    <div className="sidebar-filter"><label className="search-field"><Icon name="search"/><input aria-label="筛选会话" placeholder="筛选会话" value={query} onChange={event => filter(event.target.value)}/>{query && <IconButton icon="close" label="清空筛选" onClick={() => filter('')}/>}</label></div>
     <div className="sidebar-list">
       {local}
+      {groups.size > 0 && <div className="group-toolbar">
+        <span>会话分组</span>
+        <button type="button" onClick={toggleAll}>
+          <Icon name={allCollapsed ? 'expand-all' : 'collapse-all'} size={12}/>
+          {allCollapsed ? '全部展开' : '全部折叠'}
+        </button>
+      </div>}
       {[...groups].map(([group, entries]) => {
         const collapseKey = group || '未分组';
-        const expanded = !(query ? filteredCollapsed : collapsed).has(collapseKey);
-        const toggle = () => (query ? setFilteredCollapsed : setCollapsed)(previous => {
+        const expanded = !collapsed.has(collapseKey);
+        const toggle = () => setCollapsed(previous => {
           const next = new Set(previous);
           if (next.has(collapseKey)) next.delete(collapseKey);
           else next.add(collapseKey);
@@ -105,9 +118,7 @@ function SessionSidebar({
         return <section key={group} className={`session-group ${dropGroup === group ? 'group-drop' : ''}`}
           onDragOver={group ? event => dragOverGroup(event, group) : undefined}
           onDragLeave={group ? event => dragLeaveGroup(event, group) : undefined}
-          onDrop={group ? event => { void onDropGroup(event, group).then(moved => {
-            if (moved) setFilteredCollapsed(previous => new Set([...previous].filter(name => name !== group)));
-          }); } : undefined}>
+          onDrop={group ? event => { void onDropGroup(event, group); } : undefined}>
           <div className="group-heading" onContextMenu={group ? event => { event.preventDefault(); openMenu(); } : undefined}>
             <button className="group-label" aria-expanded={expanded} aria-haspopup={group ? 'menu' : undefined} onClick={toggle}
               onKeyDown={event => {
@@ -115,8 +126,8 @@ function SessionSidebar({
                   event.preventDefault(); openMenu();
                 }
               }}>
-              <Icon name={expanded ? 'down' : 'chevron'} size={13}/><Icon name="folder" size={14}/>
-              <span>{group || '未分组'}</span><small>{entries.length}</small>
+              <Icon name="chevron" size={12}/>
+              <span className="group-title">{group || '未分组'}</span><small className="group-count">{entries.length}</small>
             </button>
             {group && <button type="button" className="icon-button group-add" title="新建会话到此分组"
               aria-label={`新建会话到「${group}」`} onClick={add}><Icon name="plus" size={14}/></button>}
@@ -138,25 +149,25 @@ function SessionSidebar({
               }}><Icon name={expanded ? 'chevron' : 'down'}/>{expanded ? '折叠分组' : '展开分组'}</button>
             </div>}
           </div>
-          {expanded && entries.map(profile => <div key={profile.id} className={`profile-wrap ${selected === profile.id ? 'selected' : ''}`}>
-          <button className="profile-row" draggable onDragStart={event => drag(event, profile)} title={`双击连接 ${profile.name}`}
-            onClick={() => setSelected(profile.id)} onDoubleClick={() => connect(profile)}
-            onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); connect(profile); } }}
-            onContextMenu={event => { event.preventDefault(); setMenu({ type: 'profile', id: profile.id }); }}>
-            <span className="profile-icon"><Icon name="server" size={15}/></span><span className="profile-text"><strong>{profile.name}</strong><small>{profile.username}@{profile.host}</small></span>
-          </button>
-          <button className="icon-button profile-more" aria-label={`管理 ${profile.name}`} aria-expanded={menu?.type === 'profile' && menu.id === profile.id}
-            onClick={event => { event.stopPropagation(); setMenu(value => value?.type === 'profile' && value.id === profile.id ? null : { type: 'profile', id: profile.id }); }}><Icon name="more"/></button>
-          {menu?.type === 'profile' && menu.id === profile.id && <div className="profile-menu">
-            <button onClick={() => connect(profile)}><Icon name="bolt"/> 连接</button>
-            <button onClick={() => edit({ type: 'edit', profile })}><Icon name="edit"/> 编辑</button>
-            <button onClick={() => edit({ type: 'duplicate', profile })}><Icon name="copy"/> 复制</button>
-            <button className="error" onClick={() => edit({ type: 'delete', profile })}><Icon name="trash"/> 删除</button>
-          </div>}
-        </div>)}
+          {expanded && <div className="group-items">{entries.map(profile => <div key={profile.id} className={`profile-wrap ${selected === profile.id ? 'selected' : ''}`}>
+            <button className="profile-row" draggable onDragStart={event => drag(event, profile)} title={`双击连接 ${profile.name}`}
+              onClick={() => setSelected(profile.id)} onDoubleClick={() => connect(profile)}
+              onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); connect(profile); } }}
+              onContextMenu={event => { event.preventDefault(); setMenu({ type: 'profile', id: profile.id }); }}>
+              <span className="profile-icon"><Icon name="server" size={15}/></span><span className="profile-text"><strong>{profile.name}</strong><small>{profile.username}@{profile.host}</small></span>
+            </button>
+            <button className="icon-button profile-more" aria-label={`管理 ${profile.name}`} aria-expanded={menu?.type === 'profile' && menu.id === profile.id}
+              onClick={event => { event.stopPropagation(); setMenu(value => value?.type === 'profile' && value.id === profile.id ? null : { type: 'profile', id: profile.id }); }}><Icon name="more"/></button>
+            {menu?.type === 'profile' && menu.id === profile.id && <div className="profile-menu">
+              <button onClick={() => connect(profile)}><Icon name="bolt"/> 连接</button>
+              <button onClick={() => edit({ type: 'edit', profile })}><Icon name="edit"/> 编辑</button>
+              <button onClick={() => edit({ type: 'duplicate', profile })}><Icon name="copy"/> 复制</button>
+              <button className="error" onClick={() => edit({ type: 'delete', profile })}><Icon name="trash"/> 删除</button>
+            </div>}
+          </div>)}</div>}
         </section>;
       })}
-      {!groups.size && <p className="sidebar-empty">{profiles.length ? '没有匹配的会话' : '还没有保存的会话'}</p>}
+      {!groups.size && <p className="sidebar-empty">还没有保存的会话</p>}
       {children}
     </div>
   </>;
@@ -454,11 +465,11 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
   };
   const groupDrop = async (event: DragEvent, group: string) => {
     const item = drag.current;
-    if (item?.kind !== 'host') return false;
+    if (item?.kind !== 'host') return;
     event.preventDefault();
     finishDrag();
     const { id, name, group: from } = item.profile;
-    if (from === group) return false;
+    if (from === group) return;
     try {
       const moved = await bridge.moveProfile(id, from, group);
       if (moved) {
@@ -466,10 +477,8 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
         setCollapsedGroups(previous => new Set([...previous].filter(value => value !== group)));
         setMessage(`已将「${name}」移至「${group}」`);
       }
-      return moved;
     } catch (error) {
       setMessage(`移动会话失败：${String(error)}`);
-      return false;
     }
   };
   const detach = (pane: Pane, source: Tab) => {
@@ -710,7 +719,8 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
             if (current && typeof current === 'object' && 'group' in current && current.group === group
               && !event.currentTarget.contains(event.relatedTarget as Node)) setDrop(null);
           }}
-          local={<section><div className="mhead">本地终端</div>{localCommands.map(item => <button key={item.title} className="mi" onClick={item.run}><Icon name="terminal"/>{item.title}</button>)}</section>}>
+          local={<div className="local-strip" role="group" aria-label="本地终端">{localCommands.map(item => <button type="button" key={item.title}
+            className="local-pill" onClick={item.run}><Icon name={item.icon} size={14}/>{item.title}</button>)}</div>}>
           <section><button className="sb-group" aria-expanded={!workspacesCollapsed} onClick={() => setWorkspacesCollapsed(!workspacesCollapsed)}>
             <Icon name={workspacesCollapsed ? 'chevron' : 'down'} size={12}/><span>工作区</span><span className="cnt">{saved.length}</span>
           </button>{!workspacesCollapsed && saved.map(item => <div className="workspace-entry" key={item.id} onContextMenu={event => {

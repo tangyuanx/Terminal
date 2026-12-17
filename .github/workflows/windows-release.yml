@@ -119,8 +119,8 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.signed && github.repository == 'tangyuanx/Terminal'
         shell: pwsh
         env:
-          TERMINAL_BASELINE_VERSION: '0.2.3'
-          TERMINAL_BASELINE_SHA256: 'c2bd49baf55aae6f4ae9f1d89bcab09095219b65248a65ccead2d33f3cd5d05d'
+          TERMINAL_BASELINE_VERSION: '0.2.4'
+          TERMINAL_BASELINE_SHA256: 'c6f645cd8e8ef1ca07634084fcdd3058582f3753c6ac29119ce0e01d81ebdbec'
         run: |
           function Run-Hidden([string] $exe, [string] $arguments, [int] $timeout) {
             $start = [Diagnostics.ProcessStartInfo]::new($exe, $arguments)

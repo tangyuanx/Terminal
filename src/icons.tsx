@@ -17,6 +17,8 @@ const shapes: Record<string, ReactNode> = {
   chevron: <path d="m9 5 7 7-7 7"/>,
   down: <path d="m6 9 6 6 6-6"/>,
   up: <path d="m6 15 6-6 6 6"/>,
+  'collapse-all': <path d="m7 11 5-5 5 5m-10 7 5-5 5 5"/>,
+  'expand-all': <path d="m7 6 5 5 5-5m-10 7 5 5 5-5"/>,
   server: <><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 12h16m-12-4h1m-1 8h1"/></>,
   more: <><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></>,
   one: <rect x="3" y="4" width="18" height="16" rx="2"/>,
