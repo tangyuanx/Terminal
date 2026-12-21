@@ -26,12 +26,13 @@ export function Dialog({ title, close, children, wide = false, initialFocus }: {
 
 const blank: Connection = { name: '', host: '', port: 22, username: '', auth: 'password', keyPath: '' };
 
-function GroupField({ group, change, profiles }: { group: string; change: (value: string) => void; profiles: Profile[] }) {
+function GroupField({ group, change, profiles, input }: {
+  group: string; change: (value: string) => void; profiles: Profile[]; input: RefObject<HTMLInputElement | null>;
+}) {
   const id = useId();
   const [open, setOpen] = useState(false);
   const [filtering, setFiltering] = useState(false);
   const [active, setActive] = useState(-1);
-  const input = useRef<HTMLInputElement>(null);
   const names = [...new Set(profiles.map(profile => profile.group.trim()).filter(Boolean))];
   const options = filtering ? names.filter(name => name.toLowerCase().includes(group.trim().toLowerCase())) : names;
   const expanded = open && options.length > 0;
@@ -82,10 +83,11 @@ function GroupField({ group, change, profiles }: { group: string; change: (value
   </div>;
 }
 
-export function ConnectionForm({ mode, original, initialGroup, persistent, close, submit, profiles }: {
+export function ConnectionForm({ mode, original, initialGroup, focusGroup, persistent, close, submit, profiles }: {
   mode: 'direct' | 'save' | 'edit' | 'duplicate';
   original?: Profile;
   initialGroup?: string;
+  focusGroup?: boolean;
   profiles: Profile[];
   persistent: boolean;
   close: () => void;
@@ -101,6 +103,7 @@ export function ConnectionForm({ mode, original, initialGroup, persistent, close
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const initialFocus = useRef<HTMLInputElement>(null);
+  const groupInput = useRef<HTMLInputElement>(null);
   const direct = mode === 'direct';
   const title = { direct: '临时直连', save: '新建会话', edit: '编辑会话', duplicate: '复制会话' }[mode];
   const changed = original && (
@@ -121,11 +124,11 @@ export function ConnectionForm({ mode, original, initialGroup, persistent, close
       .catch(reason => setError(String(reason))).finally(() => setBusy(false));
   };
 
-  return <Dialog title={title} close={close} initialFocus={initialFocus}>
+  return <Dialog title={title} close={close} initialFocus={focusGroup ? groupInput : initialFocus}>
     <form className="dialog-body" onSubmit={save}>
       <div className="fields">
         <label>{direct ? '显示名称（可选）' : '会话名称'}<input ref={direct ? undefined : initialFocus} value={connection.name} required={!direct} maxLength={100} placeholder="例如 production" onChange={e => field('name', e.target.value)}/></label>
-        {!direct && <GroupField group={group} change={setGroup} profiles={profiles}/>}
+        {!direct && <GroupField group={group} change={setGroup} profiles={profiles} input={groupInput}/>}
         <label className="host-input">主机<input ref={direct ? initialFocus : undefined} value={connection.host} required maxLength={253} placeholder="hostname 或 IP" onChange={e => field('host', e.target.value)}/></label>
         <label>端口<input type="number" min="1" max="65535" value={connection.port || ''} required onChange={e => field('port', Number(e.target.value))}/></label>
         <label>用户名<input value={connection.username} required maxLength={256} placeholder="例如 ops" onChange={e => field('username', e.target.value)}/></label>

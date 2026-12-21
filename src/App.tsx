@@ -14,7 +14,7 @@ import { useTerminalSettings } from './terminalSettings';
 const TerminalPane = lazy(() => import('./TerminalPane').then(module => ({ default: module.TerminalPane })));
 
 type Modal = { type: 'direct'; pane: Pane; tab: string }
-  | { type: 'save' | 'edit' | 'duplicate'; profile?: Profile; group?: string }
+  | { type: 'save' | 'edit' | 'duplicate'; profile?: Profile; group?: string; focusGroup?: boolean }
   | { type: 'delete'; profile: Profile }
   | { type: 'settings'; section?: 'terminal' | 'highlight' | 'logs' | 'hosts' | 'snippets' | 'keys' | 'about' };
 
@@ -52,11 +52,12 @@ function Divider({ axis, value, change }: { axis: 'horizontal' | 'vertical'; val
 }
 
 function SessionSidebar({
-  profiles, connect, edit, drag, collapsed, setCollapsed, dropGroup, dragOverGroup, dragLeaveGroup, onDropGroup, header, local, children,
+  profiles, connect, edit, openBackgroundMenu, drag, collapsed, setCollapsed, dropGroup, dragOverGroup, dragLeaveGroup, onDropGroup, header, local, children,
 }: {
   profiles: Profile[];
   connect: (profile: Profile) => void;
   edit: (modal: Modal) => void;
+  openBackgroundMenu: (x: number, y: number) => void;
   drag: (event: DragEvent, profile: Profile) => void;
   collapsed: Set<string>;
   setCollapsed: React.Dispatch<React.SetStateAction<Set<string>>>;
@@ -95,7 +96,12 @@ function SessionSidebar({
   });
   return <>
     {header}
-    <div className="sidebar-list">
+    <div className="sidebar-list" onContextMenu={event => {
+      if (event.target !== event.currentTarget && !(event.target instanceof Element && event.target.matches('.sidebar-empty'))) return;
+      event.preventDefault();
+      setMenu(null);
+      openBackgroundMenu(event.clientX, event.clientY);
+    }}>
       {local}
       {groups.size > 0 && <div className="group-toolbar">
         <span>会话分组</span>
@@ -181,7 +187,7 @@ type PersistedTarget = { profile: string } | { local: NonNullable<Target['local'
 type SavedLayout = { id: string; title: string; layout: Layout; horizontal: number; vertical: number; targets: (PersistedTarget | null)[] };
 type RestoredTab = SavedLayout & { active: number };
 type LegacyWorkspace = Omit<SavedLayout, 'targets'> & { profiles: (string | null)[] };
-type Menu = { x: number; y: number; tab?: Tab };
+type Menu = { x: number; y: number; tab?: Tab; sidebar?: true };
 type Command = { icon: string; title: string; detail?: string; run: () => void };
 
 function preference<T>(name: string, fallback: T): T {
@@ -636,10 +642,15 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
       { icon: 'close', title: '关闭右侧', run: () => closeTabs(tabs.slice(tabs.indexOf(item) + 1)) },
       { icon: 'close', title: '关闭', run: () => closeTabs([item]) },
     ];
-  })() : [
+  })() : menu?.sidebar ? [
+    { icon: 'folder', title: '新建分组', run: () => setModal({ type: 'save', focusGroup: true }) },
+    { icon: 'plus', title: '新建主机', run: () => setModal({ type: 'save' }) },
+  ] : [
     ...hostCommands.slice(0, 6), ...workspaceCommands,
     { icon: 'terminal', title: '命令面板', run: () => setPalette('all') }, ...settingsSections,
   ];
+  const menuWidth = menu?.sidebar ? 242 : 296;
+  const menuHeight = menu?.sidebar ? 80 : 250;
   const layoutName = { 1: 'single', 2: 'split-v', 3: 'split-h', 4: 'quad', 5: 'tri' }[tab.layout];
 
   return <div className={`workspace win ${statusVisible ? '' : 'status-hidden'}`} data-theme={resolvedTheme}
@@ -711,6 +722,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
       {drawer === 'hosts' && <aside className={`sidebar ${pinned ? '' : 'overlay'}`} aria-label="主机抽屉">
         <SessionSidebar profiles={profiles} connect={profile => newTab(profileTarget(profile))}
           edit={value => { setFormError(''); setModal(value); }}
+          openBackgroundMenu={(x, y) => setMenu({ x, y, sidebar: true })}
           drag={(event, profile) => beginDrag(event, { kind: 'host', profile })} header={drawerHead()}
           collapsed={collapsedGroups} setCollapsed={setCollapsedGroups}
           dropGroup={drop && typeof drop === 'object' && 'group' in drop ? drop.group : undefined}
@@ -860,8 +872,16 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
             onClick={() => saveDownload(`${log.title.replace(/[^\p{L}\p{N}_-]/gu, '_')}-buffer.log`, log.text, 'text/plain;charset=utf-8')}>导出缓冲区 .log</button>}
       </div></div>
     </div>}
-    {menu && <div className="fly" style={{ left: Math.max(8, Math.min(menu.x, window.innerWidth - 304)), top: Math.min(menu.y, window.innerHeight - 250), width: 296 }}>
-      {menuCommands.map((item, i) => <button className="mi" key={item.title} onClick={() => { setMenu(null); item.run(); }}>
+    {menu && <div className="fly" role={menu.sidebar ? 'menu' : undefined} aria-label={menu.sidebar ? '主机侧栏背景' : undefined}
+      style={{ left: Math.max(8, Math.min(menu.x, window.innerWidth - menuWidth - 8)), top: Math.min(menu.y, window.innerHeight - menuHeight), width: menuWidth }}
+      onContextMenu={menu.sidebar ? event => event.preventDefault() : undefined}
+      onKeyDown={menu.sidebar ? event => {
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+        event.preventDefault();
+        Array.from(event.currentTarget.querySelectorAll('button')).find(button => button !== document.activeElement)?.focus();
+      } : undefined}>
+      {menuCommands.map((item, i) => <button className="mi" key={item.title} role={menu.sidebar ? 'menuitem' : undefined}
+        autoFocus={menu.sidebar && i === 0} onClick={() => { setMenu(null); item.run(); }}>
         <span className="ico"><Icon name={item.icon}/></span><span className="lbl">{item.title}</span>
         {!menu.tab && item.icon === 'server' && <kbd>Ctrl+Shift+{i + 1}</kbd>}
       </button>)}
@@ -877,6 +897,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
       <ConnectionForm key={modal.type === 'direct' ? `direct-${modal.pane.id}` : `${modal.type}-${modal.profile?.id ?? ''}`}
         mode={modal.type} original={modal.type === 'direct' ? undefined : modal.profile}
         initialGroup={modal.type === 'direct' ? undefined : modal.group}
+        focusGroup={modal.type !== 'direct' && modal.focusGroup}
         persistent={initial.persistentSecrets} profiles={profiles} close={() => setModal(null)}
         submit={async (connection, group, edit) => {
           if (modal.type === 'direct') {

@@ -820,13 +820,75 @@ test('host sidebar collapses and expands named and ungrouped sessions across rel
   await expect(collapseAll).toBeVisible();
 });
 
-test('an empty host sidebar has local launchers and no group folding control', async ({ page }) => {
+test('an empty host sidebar opens the background menu without group folding controls', async ({ page }) => {
   await fixture(page, { profiles: [] });
   await page.getByRole('button', { name: '主机侧栏' }).click();
   const hosts = sidebar(page);
-  await expect(hosts.getByText('还没有保存的会话')).toBeVisible();
+  const empty = hosts.getByText('还没有保存的会话');
+  const menu = page.getByRole('menu', { name: '主机侧栏背景' });
+  await expect(empty).toBeVisible();
   await expect(hosts.getByRole('group', { name: '本地终端' })).toBeVisible();
   await expect(hosts.getByRole('button', { name: /^全部(折叠|展开)$/ })).toHaveCount(0);
+  await hosts.getByRole('button', { name: '新建主机', exact: true }).click({ button: 'right' });
+  await expect(menu).toBeHidden();
+
+  await empty.click({ button: 'right' });
+  await expect(menu.getByRole('menuitem', { name: '新建分组' })).toBeVisible();
+  await menu.getByRole('menuitem', { name: '新建主机' }).click();
+  const add = page.getByRole('dialog', { name: '新建会话' });
+  await expect(add.getByLabel('会话名称')).toBeFocused();
+  await expect(add.getByRole('combobox', { name: '分组' })).toHaveValue('');
+});
+
+test('host sidebar background menu creates a group through the saved session form', async ({ page }) => {
+  await fixture(page);
+  const openHosts = page.getByRole('button', { name: '主机侧栏' });
+  await openHosts.click();
+  const hosts = sidebar(page);
+  await hosts.getByRole('button', { name: '固定抽屉' }).click();
+  const list = hosts.locator('.sidebar-list');
+  const cards = list.locator('.session-group');
+  await expect(cards).toHaveCount(2);
+  const first = (await cards.first().boundingBox())!;
+  const second = (await cards.last().boundingBox())!;
+  const menu = page.getByRole('menu', { name: '主机侧栏背景' });
+
+  await page.mouse.click(first.x + 2, first.y + first.height / 2, { button: 'right' });
+  await expect(menu).toBeHidden();
+  const firstBottom = first.y + first.height;
+  expect(second.y).toBeGreaterThan(firstBottom);
+  await page.mouse.click(first.x + first.width / 2, (firstBottom + second.y) / 2, { button: 'right' });
+  await expect(menu.getByRole('menuitem', { name: '新建分组' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(hosts).toBeVisible();
+
+  const listBounds = (await list.boundingBox())!;
+  const workspace = (await hosts.getByRole('button', { name: /^工作区\s+0$/ }).boundingBox())!;
+  const bottom = listBounds.y + listBounds.height - 20;
+  expect(bottom).toBeGreaterThan(workspace.y + workspace.height);
+  await page.mouse.click(listBounds.x + listBounds.width / 2, bottom, { button: 'right' });
+  const newGroup = menu.getByRole('menuitem', { name: '新建分组' });
+  await expect(newGroup).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: '新建主机' })).toBeVisible();
+  await newGroup.click({ button: 'right' });
+  await expect(newGroup).toBeVisible();
+  await newGroup.click();
+
+  const add = page.getByRole('dialog', { name: '新建会话' });
+  const group = add.getByRole('combobox', { name: '分组' });
+  await expect(group).toBeFocused();
+  await group.fill('  临时分组  ');
+  await add.getByLabel('会话名称').fill('新增主机');
+  await add.getByLabel('主机', { exact: true }).fill('new-group.example');
+  await add.getByLabel('用户名').fill('fixture');
+  await add.getByRole('button', { name: '保存会话' }).click();
+  const created = hosts.getByRole('button', { name: /^临时分组\s+1$/ });
+  await expect(created).toBeVisible();
+  expect((await commands(page, 'save_profile')).at(-1)?.params.profile.group).toBe('临时分组');
+  await page.reload();
+  await openHosts.click();
+  await expect(created).toBeVisible();
 });
 
 test('saved group combobox and both group creation entry points', async ({ page }) => {
@@ -859,7 +921,12 @@ test('saved group combobox and both group creation entry points', async ({ page 
 
   await development.click({ button: 'right' });
   const menu = hosts.getByRole('menu', { name: '管理分组 开发与测试' });
+  const backgroundMenu = page.getByRole('menu', { name: '主机侧栏背景' });
   await expect(menu.getByRole('menuitem', { name: '折叠分组' })).toBeVisible();
+  await expect(backgroundMenu).toBeHidden();
+  await menu.getByRole('menuitem', { name: '折叠分组' }).click({ button: 'right' });
+  await expect(menu).toBeVisible();
+  await expect(backgroundMenu).toBeHidden();
   await shot(page, 'v022-group-menu');
   await menu.getByRole('menuitem', { name: '新建会话到此分组' }).click();
   await expect(add.getByLabel('会话名称')).toBeFocused();
@@ -869,8 +936,15 @@ test('saved group combobox and both group creation entry points', async ({ page 
   await add.getByLabel('用户名').fill('fixture');
   await add.getByRole('button', { name: '保存会话' }).click();
   await expect(hosts.getByRole('button', { name: /新增节点 fixture/ })).toBeVisible();
-  await hosts.getByRole('button', { name: '管理 新增节点' }).click();
-  await hosts.getByRole('button', { name: '编辑', exact: true }).click();
+  await hosts.getByRole('button', { name: /新增节点 fixture/ }).click({ button: 'right' });
+  await expect(backgroundMenu).toBeHidden();
+  const editAction = hosts.getByRole('button', { name: '编辑', exact: true });
+  await expect(editAction).toBeVisible();
+  const manageHost = hosts.getByRole('button', { name: '管理 新增节点' });
+  await manageHost.click();
+  await expect(editAction).toBeHidden();
+  await manageHost.click();
+  await editAction.click();
   const edit = page.getByRole('dialog', { name: '编辑会话' });
   await edit.getByRole('combobox', { name: '分组' }).fill('  全新分组  ');
   await edit.getByRole('button', { name: '保存会话' }).click();
