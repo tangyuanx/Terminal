@@ -579,7 +579,9 @@ async fn window_always_on_top(
         receive.await.map_err(|error| error.to_string())??
     };
     #[cfg(not(windows))]
-    let actual = window.is_always_on_top().map_err(|error| error.to_string())?;
+    let actual = window
+        .is_always_on_top()
+        .map_err(|error| error.to_string())?;
     if enabled.is_some_and(|enabled| enabled != actual) {
         return Err("窗口置顶状态未生效".into());
     }

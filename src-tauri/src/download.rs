@@ -55,12 +55,8 @@ pub fn choose_directory(window: &tauri::WebviewWindow) -> Result<Option<PathBuf>
         Ok(None)
     } else {
         let resolved = unsafe {
-            let resolved = SHGetPathFromIDListEx(
-                folder,
-                path.as_mut_ptr(),
-                path.len() as u32,
-                GPFIDL_DEFAULT,
-            );
+            let resolved =
+                SHGetPathFromIDListEx(folder, path.as_mut_ptr(), path.len() as u32, GPFIDL_DEFAULT);
             CoTaskMemFree(folder.cast());
             resolved
         };
@@ -125,7 +121,10 @@ impl Download {
             if !matches!(components.next(), Some(Component::Normal(part)) if part == name.as_os_str())
                 || components.next().is_some()
             {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "下载文件名无效"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "下载文件名无效",
+                ));
             }
             let destination = dir.join(name);
             match path.persist_noclobber(&destination) {
