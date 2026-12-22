@@ -109,6 +109,9 @@
   .caption { display: flex; align-self: stretch; }
   .cap-btn { width: 46px; border: 0; background: transparent; color: var(--tx-2); display: inline-flex; align-items: center; justify-content: center; cursor: default; }
   .cap-btn:hover { background: var(--chrome-hi); color: var(--tx); }
+  .cap-btn.window-topmost { width: 36px; }
+  .cap-btn.window-topmost[aria-pressed=true] { background: var(--accent-soft); color: var(--accent-tx); }
+  .cap-btn.window-topmost:focus-visible { outline: 1px solid var(--accent); outline-offset: -3px; }
   .cap-btn.close:hover { background: #c42b1c; color: #fff; }
 
   /* ===== 主体区域：主机侧栏 + 终端舞台 ===== */
@@ -222,6 +225,10 @@
   }
   .sftp-bar input:focus { border-color: var(--line-3); }
   .sftp-bar input::placeholder { color: var(--tx-3); }
+  .sftp-download-directory { display: flex; gap: 6px; align-items: center; padding: 0 10px 8px; }
+  .sftp-download-directory button { flex: none; }
+  .sftp-download-directory span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tx-2); font-size: 11.5px; }
+  .sftp-download-directory .icon-button { width: 20px; height: 20px; }
   .sftp-list { flex: 1; overflow-y: auto; padding: 0 6px 8px; }
   .sftp-list::-webkit-scrollbar { width: 6px; }
   .sftp-list::-webkit-scrollbar-thumb { background: var(--thumb); border-radius: 6px; }
@@ -587,6 +594,7 @@ h1, h2, h3, p { margin: 0; }
 .local-pill svg { color: var(--tx-3); }
 .group-toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px; padding: 2px 4px 0; color: var(--tx-2); font-size: 11px; }
 .group-toolbar > span { color: var(--tx-3); font-weight: 500; }
+.group-toolbar > div { display: flex; align-items: center; gap: 4px; }
 .group-toolbar button { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border: 0; border-radius: 5px; background: transparent; }
 .group-toolbar button:hover { background: var(--chrome-hi); color: var(--tx); }
 .session-group { margin-bottom: 7px; padding: 3px 4px; border: 1px solid var(--line); border-radius: 9px; background: var(--raise); box-shadow: 0 1px 2px #0002; }
@@ -602,6 +610,7 @@ h1, h2, h3, p { margin: 0; }
 .group-heading:hover .group-add, .group-heading .group-add:focus-visible { opacity: 1; }
 .group-heading .group-menu { top: 100%; }
 .group-items { display: flex; flex-direction: column; gap: 1px; margin-top: 1px; padding: 2px 0; border-top: 1px solid var(--line); }
+.group-empty { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; color: var(--tx-3); font-size: 11.5px; }
 .profile-wrap { display: flex; position: relative; border-radius: 6px; align-items: center; }
 .profile-wrap:hover { background: var(--chrome-hi); }
 .profile-wrap.selected { background: var(--chrome-press); }

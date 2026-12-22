@@ -26,14 +26,15 @@ export function Dialog({ title, close, children, wide = false, initialFocus }: {
 
 const blank: Connection = { name: '', host: '', port: 22, username: '', auth: 'password', keyPath: '' };
 
-function GroupField({ group, change, profiles, input }: {
-  group: string; change: (value: string) => void; profiles: Profile[]; input: RefObject<HTMLInputElement | null>;
+function GroupField({ group, change, groups }: {
+  group: string; change: (value: string) => void; groups: string[];
 }) {
   const id = useId();
+  const input = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   const [filtering, setFiltering] = useState(false);
   const [active, setActive] = useState(-1);
-  const names = [...new Set(profiles.map(profile => profile.group.trim()).filter(Boolean))];
+  const names = groups.filter(Boolean);
   const options = filtering ? names.filter(name => name.toLowerCase().includes(group.trim().toLowerCase())) : names;
   const expanded = open && options.length > 0;
   const close = () => { setOpen(false); setActive(-1); setFiltering(false); };
@@ -83,12 +84,12 @@ function GroupField({ group, change, profiles, input }: {
   </div>;
 }
 
-export function ConnectionForm({ mode, original, initialGroup, focusGroup, persistent, close, submit, profiles }: {
+export function ConnectionForm({ mode, original, initialGroup, persistent, close, submit, profiles, groups }: {
   mode: 'direct' | 'save' | 'edit' | 'duplicate';
   original?: Profile;
   initialGroup?: string;
-  focusGroup?: boolean;
   profiles: Profile[];
+  groups: string[];
   persistent: boolean;
   close: () => void;
   submit: (connection: Connection, group: string, edit: SecretEdit) => Promise<void>;
@@ -103,7 +104,6 @@ export function ConnectionForm({ mode, original, initialGroup, focusGroup, persi
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const initialFocus = useRef<HTMLInputElement>(null);
-  const groupInput = useRef<HTMLInputElement>(null);
   const direct = mode === 'direct';
   const title = { direct: '临时直连', save: '新建会话', edit: '编辑会话', duplicate: '复制会话' }[mode];
   const changed = original && (
@@ -124,11 +124,11 @@ export function ConnectionForm({ mode, original, initialGroup, focusGroup, persi
       .catch(reason => setError(String(reason))).finally(() => setBusy(false));
   };
 
-  return <Dialog title={title} close={close} initialFocus={focusGroup ? groupInput : initialFocus}>
+  return <Dialog title={title} close={close} initialFocus={initialFocus}>
     <form className="dialog-body" onSubmit={save}>
       <div className="fields">
         <label>{direct ? '显示名称（可选）' : '会话名称'}<input ref={direct ? undefined : initialFocus} value={connection.name} required={!direct} maxLength={100} placeholder="例如 production" onChange={e => field('name', e.target.value)}/></label>
-        {!direct && <GroupField group={group} change={setGroup} profiles={profiles} input={groupInput}/>}
+        {!direct && <GroupField group={group} change={setGroup} groups={groups}/>}
         <label className="host-input">主机<input ref={direct ? initialFocus : undefined} value={connection.host} required maxLength={253} placeholder="hostname 或 IP" onChange={e => field('host', e.target.value)}/></label>
         <label>端口<input type="number" min="1" max="65535" value={connection.port || ''} required onChange={e => field('port', Number(e.target.value))}/></label>
         <label>用户名<input value={connection.username} required maxLength={256} placeholder="例如 ops" onChange={e => field('username', e.target.value)}/></label>
@@ -174,11 +174,19 @@ const sections = [
 ] as const;
 type Section = typeof sections[number][0];
 type Theme = 'dark' | 'light' | 'system';
+export const defaultWindowTopmostShortcut = 'Ctrl+Shift+F12';
 const shortcuts = [
   ['connect', '快捷连接', 'Ctrl+Shift+T'], ['commands', '命令面板', 'Ctrl+Shift+P'],
   ['sidebar', '主机侧栏', 'Ctrl+B'], ['files', '文件传输', 'Ctrl+Shift+E'],
   ['zoom', '放大窗格', 'Ctrl+Shift+Z'], ['settings', '打开设置', 'Ctrl+,'], ['close', '关闭标签', 'Ctrl+Shift+W'],
+  ['alwaysOnTop', '窗口置顶', defaultWindowTopmostShortcut],
 ];
+
+export function shortcutBinding(bindings: Record<string, string>, id: string, standard: string) {
+  if (id === 'alwaysOnTop' && !bindings[id] && shortcuts.some(([other, , fallback]) =>
+    other !== id && (bindings[other] ?? fallback) === standard)) return undefined;
+  return bindings[id] ?? standard;
+}
 type Snippet = { name: string; text: string };
 
 export function SettingsForm({ settings, bridge, close, saveSettings, theme, changeTheme, initialSection, statusVisible,
@@ -206,7 +214,7 @@ export function SettingsForm({ settings, bridge, close, saveSettings, theme, cha
         if (['Control', 'Meta', 'Alt', 'Shift'].includes(event.key)) return;
         const chord = [event.ctrlKey || event.metaKey ? 'Ctrl' : '', event.altKey ? 'Alt' : '', event.shiftKey ? 'Shift' : '', event.key.length === 1 ? event.key.toUpperCase() : event.key].filter(Boolean).join('+');
         if (!(event.ctrlKey || event.metaKey || event.altKey)) { setError('请使用包含 Ctrl 或 Alt 的组合键'); return; }
-        if (shortcuts.some(([id, , standard]) => id !== recording && (bindings[id] ?? standard) === chord)) {
+        if (shortcuts.some(([id, , standard]) => id !== recording && shortcutBinding(bindings, id, standard) === chord)) {
           setError('该快捷键已经分配'); return;
         }
         changeBindings({ ...bindings, [recording]: chord });
@@ -378,7 +386,7 @@ export function SettingsForm({ settings, bridge, close, saveSettings, theme, cha
     </>}
     {section === 'keys' && <div className="kbd-list">{shortcuts.map(([id, title, standard]) => <div className="kbd-row" key={id}>
       <span>{title}</span><button type="button" className={`kbd-key ${recording === id ? 'rec' : ''}`} aria-label={`录制 ${title}`} onClick={() => setRecording(id)}>
-        {recording === id ? '请按组合键' : bindings[id] ?? standard}</button>
+        {recording === id ? '请按组合键' : shortcutBinding(bindings, id, standard) ?? '未设置'}</button>
     </div>)}</div>}
     {section === 'about' && <>
       <div className="card"><Icon name="terminal"/><span className="ct"><b>Terminal</b><small>v{update.current}</small></span>

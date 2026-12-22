@@ -13,7 +13,7 @@ mod store;
 mod tools_pipe;
 mod updater;
 
-use model::{Connection, Profile, ProfileSummary, Settings};
+use model::{Connection, Profile, Settings};
 use serde::Serialize;
 use ssh::{Credential, Event, Sessions, Size};
 use std::{
@@ -23,7 +23,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use store::{PlatformProtector, SecretEdit, Store};
+use store::{GroupEdit, PlatformProtector, ProfileCatalog, SecretEdit, Store};
 use tauri::{AppHandle, Manager, State, ipc::Channel};
 use updater::{ReleaseConfig, Snapshot, Updates};
 use zeroize::Zeroizing;
@@ -44,20 +44,23 @@ struct AppState {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InitialState {
-    profiles: Vec<ProfileSummary>,
+    #[serde(flatten)]
+    catalog: ProfileCatalog,
     settings: Settings,
     persistent_secrets: bool,
     hidden_smoke: bool,
+    directory_picker_available: bool,
     update: Snapshot,
 }
 
 #[tauri::command]
 fn initialize(state: State<'_, AppState>) -> InitialState {
     InitialState {
-        profiles: state.store.profiles(),
+        catalog: state.store.profile_catalog(),
         settings: state.store.settings(),
         persistent_secrets: state.store.persistent_secrets(),
         hidden_smoke: state.smoke.is_some(),
+        directory_picker_available: cfg!(windows) && state.smoke.is_none(),
         update: state.updates.snapshot(),
     }
 }
@@ -68,20 +71,26 @@ fn save_profile(
     profile: Profile,
     secret: SecretEdit,
     source: Option<String>,
-) -> Result<Vec<ProfileSummary>> {
+) -> Result<ProfileCatalog> {
     state.store.save_profile(profile, secret, source)?;
-    Ok(state.store.profiles())
+    Ok(state.store.profile_catalog())
 }
 
 #[tauri::command]
-fn delete_profile(state: State<'_, AppState>, id: String) -> Result<Vec<ProfileSummary>> {
+fn delete_profile(state: State<'_, AppState>, id: String) -> Result<ProfileCatalog> {
     state.store.delete_profile(&id)?;
-    Ok(state.store.profiles())
+    Ok(state.store.profile_catalog())
 }
 
 #[tauri::command]
 fn move_profile(state: State<'_, AppState>, id: String, from: String, to: String) -> Result<bool> {
     state.store.move_profile(&id, &from, &to)
+}
+
+#[tauri::command]
+fn edit_group(state: State<'_, AppState>, edit: GroupEdit) -> Result<ProfileCatalog> {
+    state.store.edit_group(edit)?;
+    Ok(state.store.profile_catalog())
 }
 
 #[tauri::command]
@@ -155,11 +164,44 @@ async fn sftp_request(
 }
 
 #[tauri::command]
+async fn sftp_choose_download_directory(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<PathBuf>> {
+    if state.smoke.is_some() {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let owner = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let _ = send.send(download::choose_directory(&owner));
+            })
+            .map_err(|error| format!("无法打开目录选择器：{error}"))?;
+        let directory = receive.await.map_err(|error| error.to_string())??;
+        if let Some(path) = &directory {
+            download::validate_directory(path)
+                .await
+                .map_err(|error| format!("无法使用所选下载目录：{error}"))?;
+        }
+        Ok(directory)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Err("当前平台不支持选择本地下载目录".into())
+    }
+}
+
+#[tauri::command]
 async fn sftp_download(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     path: String,
+    directory: Option<PathBuf>,
     progress: Channel<sftp::Progress>,
 ) -> Result<PathBuf> {
     let name = path
@@ -168,13 +210,25 @@ async fn sftp_download(
         .filter(|name| !name.is_empty())
         .ok_or("远端文件名无效")?
         .to_owned();
-    let mut local = download::Download::new(download_directory(&app, &state)?)
-        .map_err(|error| error.to_string())?;
+    let directory = match directory {
+        Some(directory) if state.smoke.is_none() => directory,
+        _ => download_directory(&app, &state)?,
+    };
+    let resolved = download::validate_directory(&directory)
+        .await
+        .map_err(|error| format!("无法使用下载目录：{error}"))?;
+    let mut local = download::Download::new(resolved)
+        .map_err(|error| format!("无法在下载目录创建文件：{error}"))?;
     let (channel, cancelled, _lease) = state.ssh.file_channel(&id).await?;
     let result = sftp::download(&channel, path, &mut local.file, Some(&progress), &cancelled).await;
     let _ = channel.close().await;
     result?;
-    local.finish(&name).await.map_err(|error| error.to_string())
+    let saved = local
+        .finish(&name)
+        .await
+        .map_err(|error| error.to_string())?;
+    let file = saved.file_name().ok_or("下载文件名无效")?;
+    Ok(directory.join(file))
 }
 
 fn download_directory(app: &AppHandle, state: &AppState) -> Result<PathBuf> {
@@ -499,6 +553,62 @@ fn window_action(
 }
 
 #[tauri::command]
+async fn window_always_on_top(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    enabled: Option<bool>,
+) -> Result<bool> {
+    if state.smoke.is_some() {
+        return Err("后台验证模式禁用窗口操作".into());
+    }
+    if let Some(enabled) = enabled {
+        window
+            .set_always_on_top(enabled)
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(windows)]
+    let actual = {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let owner = window.clone();
+        // Read the Win32 style on the window thread after the queued Tauri setter.
+        window
+            .run_on_main_thread(move || {
+                let _ = send.send(window_topmost_style(&owner));
+            })
+            .map_err(|error| error.to_string())?;
+        receive.await.map_err(|error| error.to_string())??
+    };
+    #[cfg(not(windows))]
+    let actual = window.is_always_on_top().map_err(|error| error.to_string())?;
+    if enabled.is_some_and(|enabled| enabled != actual) {
+        return Err("窗口置顶状态未生效".into());
+    }
+    Ok(actual)
+}
+
+#[cfg(windows)]
+fn window_topmost_style(window: &tauri::WebviewWindow) -> Result<bool> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_SUCCESS, GetLastError, SetLastError},
+        UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_TOPMOST},
+    };
+
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+    let style = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let style = GetWindowLongW(hwnd.0, GWL_EXSTYLE);
+        if style == 0 {
+            let error = GetLastError();
+            if error != ERROR_SUCCESS {
+                return Err(std::io::Error::from_raw_os_error(error as i32).to_string());
+            }
+        }
+        style
+    };
+    Ok(style as u32 & WS_EX_TOPMOST != 0)
+}
+
+#[tauri::command]
 fn smoke_binary(
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
@@ -693,6 +803,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             save_profile,
             delete_profile,
             move_profile,
+            edit_group,
             save_settings,
             validate_rules,
             ssh_start,
@@ -704,6 +815,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             archive_preview,
             archive_export,
             archive_forget,
+            sftp_choose_download_directory,
             sftp_download,
             ssh_input,
             ssh_resize,
@@ -728,7 +840,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             tools_delivery_revoke,
             smoke_binary,
             open_terminal_url,
-            window_action
+            window_action,
+            window_always_on_top
         ])
         .build(context)?;
     #[cfg(target_os = "macos")]

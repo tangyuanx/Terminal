@@ -63,7 +63,7 @@ export function DeliveryAuthorization({ tabs }: { tabs: Tab[] }) {
           void answer(request.ticket, false);
           return;
         }
-        setOffer({ hit: request, ...target });
+        void answer(request.ticket, true);
       }).catch(() => void answer(request.ticket, false));
     }));
     // Browser development and mock tests need not expose Tauri events.

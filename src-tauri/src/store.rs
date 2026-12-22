@@ -2,7 +2,7 @@ use crate::model::{AuthKind, Connection, Profile, ProfileSummary, Settings};
 use atomic_write_file::AtomicWriteFile;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -124,6 +124,57 @@ struct StoredProfile {
     revision: u64,
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct StoredProfiles {
+    groups: Vec<String>,
+    profiles: Vec<StoredProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProfileFile {
+    Current(StoredProfiles),
+    Legacy(Vec<StoredProfile>),
+}
+
+impl Default for ProfileFile {
+    fn default() -> Self {
+        Self::Current(StoredProfiles::default())
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ProfileCatalog {
+    groups: Vec<String>,
+    profiles: Vec<ProfileSummary>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub(crate) enum GroupEdit {
+    Create { name: String },
+    Rename { from: String, name: String },
+    Delete { name: String },
+}
+
+fn normalize_group(name: &str) -> &str {
+    match name.trim() {
+        "未分组" => "",
+        name => name,
+    }
+}
+
+fn validate_group(name: &str) -> Result<String> {
+    let name = normalize_group(name);
+    if name.is_empty() {
+        return Err("请输入组名，不能使用「未分组」".into());
+    }
+    if name.chars().count() > 100 {
+        return Err("组名最多 100 个字符".into());
+    }
+    Ok(name.to_owned())
+}
+
 pub(crate) struct SavedPassword {
     id: String,
     revision: u64,
@@ -138,7 +189,7 @@ pub enum SecretEdit {
 }
 
 struct StoreData {
-    profiles: Vec<StoredProfile>,
+    catalog: StoredProfiles,
     next_revision: u64,
     temporary: HashMap<String, Secret>,
     hosts: HashMap<String, String>,
@@ -197,8 +248,28 @@ impl Store {
             .map_err(|e| io::Error::other(format!("应用数据目录已被使用：{e}")))?;
         let mut settings: Settings = read_json(&root.join("settings.json"))?;
         settings.font_size = settings.font_size.clamp(10, 24);
+        let mut catalog = match read_json(&root.join("profiles.json"))? {
+            ProfileFile::Current(catalog) => catalog,
+            ProfileFile::Legacy(profiles) => StoredProfiles {
+                groups: Vec::new(),
+                profiles,
+            },
+        };
+        // Keep first-seen order, including the position of the synthetic ungrouped bucket.
+        let mut seen = HashSet::new();
+        catalog.groups.retain_mut(|name| {
+            *name = normalize_group(name).to_owned();
+            seen.insert(name.clone())
+        });
+        for stored in &mut catalog.profiles {
+            let group = &mut stored.profile.group;
+            *group = normalize_group(group).to_owned();
+            if seen.insert(group.clone()) {
+                catalog.groups.push(group.clone());
+            }
+        }
         let data = StoreData {
-            profiles: read_json(&root.join("profiles.json"))?,
+            catalog,
             next_revision: 1,
             hosts: read_json(&root.join("known-hosts.json"))?,
             settings,
@@ -216,16 +287,22 @@ impl Store {
         self.protection.persistent()
     }
 
-    pub fn profiles(&self) -> Vec<ProfileSummary> {
+    pub(crate) fn profile_catalog(&self) -> ProfileCatalog {
         let data = self.data.lock().unwrap();
-        data.profiles
+        let profiles = data
+            .catalog
+            .profiles
             .iter()
             .map(|stored| ProfileSummary {
                 profile: stored.profile.clone(),
                 has_secret: (self.protection.persistent() && stored.encrypted.is_some())
                     || data.temporary.contains_key(&stored.profile.id),
             })
-            .collect()
+            .collect();
+        ProfileCatalog {
+            groups: data.catalog.groups.clone(),
+            profiles,
+        }
     }
 
     pub fn save_profile(
@@ -238,9 +315,10 @@ impl Store {
             return Err("会话 ID 无效".into());
         }
         profile.connection.validate()?;
-        profile.group = profile.group.trim().to_owned();
+        profile.group = normalize_group(&profile.group).to_owned();
         let mut data = self.data.lock().unwrap();
         let index = data
+            .catalog
             .profiles
             .iter()
             .position(|p| p.profile.id == profile.id);
@@ -249,12 +327,13 @@ impl Store {
         }
         let previous = match (&source, index) {
             (Some(id), None) => Some(
-                data.profiles
+                data.catalog
+                    .profiles
                     .iter()
                     .find(|p| p.profile.id == *id)
                     .ok_or("源会话已删除")?,
             ),
-            (_, Some(index)) => Some(&data.profiles[index]),
+            (_, Some(index)) => Some(&data.catalog.profiles[index]),
             _ => None,
         };
         let edit = match (edit, previous) {
@@ -274,17 +353,20 @@ impl Store {
             SecretEdit::Replace { value } => self.protect(Zeroizing::new(value))?,
         };
         let id = profile.id.clone();
-        let mut profiles = data.profiles.clone();
+        let mut catalog = data.catalog.clone();
+        if !catalog.groups.contains(&profile.group) {
+            catalog.groups.push(profile.group.clone());
+        }
         let stored = StoredProfile {
             profile,
             encrypted,
             revision: data.next_revision,
         };
         match index {
-            Some(index) => profiles[index] = stored,
-            None => profiles.push(stored),
+            Some(index) => catalog.profiles[index] = stored,
+            None => catalog.profiles.push(stored),
         }
-        self.commit_profiles(&mut data, profiles)?;
+        self.commit_profiles(&mut data, catalog)?;
         data.next_revision += 1;
         Self::set_temporary(&mut data, id, temporary);
         Ok(())
@@ -303,9 +385,9 @@ impl Store {
         }
     }
 
-    fn commit_profiles(&self, data: &mut StoreData, profiles: Vec<StoredProfile>) -> Result<()> {
-        write_json(&self.root.join("profiles.json"), &profiles)?;
-        data.profiles = profiles;
+    fn commit_profiles(&self, data: &mut StoreData, catalog: StoredProfiles) -> Result<()> {
+        write_json(&self.root.join("profiles.json"), &catalog)?;
+        data.catalog = catalog;
         Ok(())
     }
 
@@ -322,9 +404,9 @@ impl Store {
 
     pub fn delete_profile(&self, id: &str) -> Result<()> {
         let mut data = self.data.lock().unwrap();
-        let mut profiles = data.profiles.clone();
-        profiles.retain(|p| p.profile.id != id);
-        self.commit_profiles(&mut data, profiles)?;
+        let mut catalog = data.catalog.clone();
+        catalog.profiles.retain(|p| p.profile.id != id);
+        self.commit_profiles(&mut data, catalog)?;
         data.temporary.remove(id);
         Ok(())
     }
@@ -332,23 +414,74 @@ impl Store {
     pub(crate) fn move_profile(&self, id: &str, from: &str, to: &str) -> Result<bool> {
         let mut data = self.data.lock().unwrap();
         let index = data
+            .catalog
             .profiles
             .iter()
             .position(|p| p.profile.id == id)
             .ok_or("会话已删除")?;
-        if data.profiles[index].profile.group != from {
+        if data.catalog.profiles[index].profile.group != from {
             return Err("会话分组已更改，请重试".into());
         }
         if from == to {
             return Ok(false);
         }
-        if to.is_empty() || !data.profiles.iter().any(|p| p.profile.group == to) {
+        if to.is_empty() || !data.catalog.groups.iter().any(|name| name == to) {
             return Err("目标分组已不存在".into());
         }
-        let mut profiles = data.profiles.clone();
-        profiles[index].profile.group = to.to_owned();
-        self.commit_profiles(&mut data, profiles)?;
+        let mut catalog = data.catalog.clone();
+        catalog.profiles[index].profile.group = to.to_owned();
+        self.commit_profiles(&mut data, catalog)?;
         Ok(true)
+    }
+
+    pub(crate) fn edit_group(&self, edit: GroupEdit) -> Result<()> {
+        let mut data = self.data.lock().unwrap();
+        let mut catalog = data.catalog.clone();
+        let position = |name: &str| {
+            catalog
+                .groups
+                .iter()
+                .position(|group| group == name && !name.is_empty())
+                .ok_or("分组已不存在")
+        };
+        let available_name = |name: &str| -> Result<String> {
+            let name = validate_group(name)?;
+            if catalog.groups.contains(&name) {
+                return Err("分组名称已存在".into());
+            }
+            Ok(name)
+        };
+        match edit {
+            GroupEdit::Create { name } => {
+                let name = available_name(&name)?;
+                catalog.groups.push(name);
+            }
+            GroupEdit::Rename { from, name } => {
+                let index = position(&from)?;
+                if name.trim() == from {
+                    return Ok(());
+                }
+                let name = available_name(&name)?;
+                for stored in &mut catalog.profiles {
+                    if stored.profile.group == from {
+                        stored.profile.group.clone_from(&name);
+                    }
+                }
+                catalog.groups[index] = name;
+            }
+            GroupEdit::Delete { name } => {
+                let index = position(&name)?;
+                if catalog
+                    .profiles
+                    .iter()
+                    .any(|stored| stored.profile.group == name)
+                {
+                    return Err("请先将会话移到其他分组或未分组".into());
+                }
+                catalog.groups.remove(index);
+            }
+        }
+        self.commit_profiles(&mut data, catalog)
     }
 
     pub(crate) fn replace_saved_password(
@@ -358,21 +491,22 @@ impl Store {
     ) -> Result<()> {
         let mut data = self.data.lock().unwrap();
         let index = data
+            .catalog
             .profiles
             .iter()
             .position(|p| p.profile.id == record.id)
             .ok_or("会话已删除")?;
-        let current = &data.profiles[index];
+        let current = &data.catalog.profiles[index];
         if current.revision != record.revision
             || current.profile.connection.auth != AuthKind::Password
         {
             return Err("会话或凭据已更改，请重新连接".into());
         }
         let (encrypted, temporary) = self.protect(value)?;
-        let mut profiles = data.profiles.clone();
-        profiles[index].encrypted = encrypted;
-        profiles[index].revision = data.next_revision;
-        self.commit_profiles(&mut data, profiles)?;
+        let mut catalog = data.catalog.clone();
+        catalog.profiles[index].encrypted = encrypted;
+        catalog.profiles[index].revision = data.next_revision;
+        self.commit_profiles(&mut data, catalog)?;
         data.next_revision += 1;
         Self::set_temporary(&mut data, record.id, temporary);
         Ok(())
@@ -385,6 +519,7 @@ impl Store {
     ) -> Result<(Connection, Option<Secret>, Option<SavedPassword>)> {
         let data = self.data.lock().unwrap();
         let stored = data
+            .catalog
             .profiles
             .iter()
             .find(|p| p.profile.id == id)
@@ -603,7 +738,7 @@ mod tests {
         let disk = root.path().join("profiles.json");
         fs::write(&disk, br#"[{"profile":{"id":"legacy","group":"","name":"Old","host":"old.example","port":22,"username":"ops","auth":"password","keyPath":""},"encrypted":null}]"#).unwrap();
         let store = Store::open(root.path().into(), Box::new(PlatformProtector)).unwrap();
-        assert_eq!(store.profiles()[0].profile.id, "legacy");
+        assert_eq!(store.profile_catalog().profiles[0].profile.id, "legacy");
         let mut jump = profile("jump");
         jump.group = "destination".into();
         store
@@ -622,7 +757,7 @@ mod tests {
         let before: serde_json::Value = read_json(&disk).unwrap();
         assert!(store.move_profile("host", "lab", "destination").unwrap());
         let mut expected = before.clone();
-        expected[2]["profile"]["group"] = "destination".into();
+        expected["profiles"][2]["profile"]["group"] = "destination".into();
         let moved: serde_json::Value = read_json(&disk).unwrap();
         assert_eq!(moved, expected);
         assert!(
@@ -650,11 +785,12 @@ mod tests {
         let reopened = Store::open(root.path().into(), Box::new(PlatformProtector)).unwrap();
         assert!(
             reopened
-                .profiles()
+                .profile_catalog()
+                .profiles
                 .iter()
                 .all(|entry| entry.profile.group == "destination")
         );
-        let host = reopened.profiles().pop().unwrap();
+        let host = reopened.profile_catalog().profiles.pop().unwrap();
         assert_eq!(
             host.profile.connection.jump_profile.as_deref(),
             Some("jump")
@@ -734,7 +870,7 @@ mod tests {
         store.delete_profile("one").unwrap();
         drop(store);
         let reopened = Store::open(root.path().into(), Box::new(TestProtector(failure))).unwrap();
-        assert_eq!(reopened.profiles().len(), 1);
+        assert_eq!(reopened.profile_catalog().profiles.len(), 1);
     }
 
     #[test]
@@ -758,7 +894,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(store.profiles().len(), 8);
+        assert_eq!(store.profile_catalog().profiles.len(), 8);
         let first = store.trust_host("[fixture]:22", "SHA256:first");
         let second = store.trust_host("[fixture]:22", "SHA256:second");
         assert!(first.is_ok() && second.is_err());
@@ -777,7 +913,7 @@ mod tests {
         store
             .save_profile(profile("one"), replace("memory-only"), None)
             .unwrap();
-        assert!(store.profiles()[0].has_secret);
+        assert!(store.profile_catalog().profiles[0].has_secret);
         assert!(
             !fs::read_to_string(root.path().join("profiles.json"))
                 .unwrap()
@@ -785,7 +921,7 @@ mod tests {
         );
         drop(store);
         let reopened = Store::open(root.path().into(), Box::new(PlatformProtector)).unwrap();
-        assert!(!reopened.profiles()[0].has_secret);
+        assert!(!reopened.profile_catalog().profiles[0].has_secret);
         assert!(reopened.resolve("one", true).unwrap().1.is_none());
     }
 

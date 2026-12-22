@@ -1,12 +1,12 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { bridge, type ArchivePreview } from './bridge';
-import { ConnectionForm, Dialog, SettingsForm } from './Forms';
+import { ConnectionForm, defaultWindowTopmostShortcut, Dialog, SettingsForm, shortcutBinding } from './Forms';
 import { Icon, IconButton } from './icons';
 import { fuzzy, makeTab, paneCount, newId } from './panes';
 import { Pane } from './panes';
 import type { Layout, Tab } from './panes';
-import type { Bootstrap, Profile, Target } from './types';
+import type { Bootstrap, GroupEdit, Profile, ProfileCatalog, Target } from './types';
 import { FileDrawer, saveDownload } from './FileDrawer';
 import { Updates } from './Updates';
 import { DeliveryAuthorization, revokeToolsDelivery } from './DeliveryAuthorization';
@@ -15,7 +15,7 @@ import { useTerminalSettings } from './terminalSettings';
 const TerminalPane = lazy(() => import('./TerminalPane').then(module => ({ default: module.TerminalPane })));
 
 type Modal = { type: 'direct'; pane: Pane; tab: string }
-  | { type: 'save' | 'edit' | 'duplicate'; profile?: Profile; group?: string; focusGroup?: boolean }
+  | { type: 'save' | 'edit' | 'duplicate'; profile?: Profile; group?: string }
   | { type: 'delete'; profile: Profile }
   | { type: 'settings'; section?: 'terminal' | 'highlight' | 'logs' | 'hosts' | 'snippets' | 'keys' | 'about' };
 
@@ -53,9 +53,11 @@ function Divider({ axis, value, change }: { axis: 'horizontal' | 'vertical'; val
 }
 
 function SessionSidebar({
-  profiles, connect, edit, openBackgroundMenu, drag, collapsed, setCollapsed, dropGroup, dragOverGroup, dragLeaveGroup, onDropGroup, header, local, children,
+  profiles, groupNames, connect, edit, openBackgroundMenu, drag, collapsed, setCollapsed, dropGroup, dragOverGroup, dragLeaveGroup, onDropGroup,
+  startGroup, deleteGroup, groupForm, header, local, children,
 }: {
   profiles: Profile[];
+  groupNames: string[];
   connect: (profile: Profile) => void;
   edit: (modal: Modal) => void;
   openBackgroundMenu: (x: number, y: number) => void;
@@ -66,18 +68,22 @@ function SessionSidebar({
   dragOverGroup: (event: DragEvent, group: string) => void;
   dragLeaveGroup: (event: DragEvent, group: string) => void;
   onDropGroup: (event: DragEvent, group: string) => Promise<void>;
+  startGroup: (from?: string) => void;
+  deleteGroup: (name: string) => void;
+  groupForm: React.ReactNode;
   header: React.ReactNode;
   local: React.ReactNode;
   children: React.ReactNode;
 }) {
   const [menu, setMenu] = useState<{ type: 'group' | 'profile'; id: string } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
-  const groups = new Map<string, Profile[]>();
+  const groups = new Map<string, Profile[]>(groupNames.map(name => [name, []]));
   for (const profile of profiles) {
     const group = profile.group;
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group)?.push(profile);
   }
+  if (!groups.get('')?.length) groups.delete('');
   useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(null);
@@ -104,13 +110,17 @@ function SessionSidebar({
       openBackgroundMenu(event.clientX, event.clientY);
     }}>
       {local}
-      {groups.size > 0 && <div className="group-toolbar">
+      <div className="group-toolbar">
         <span>会话分组</span>
-        <button type="button" onClick={toggleAll}>
-          <Icon name={allCollapsed ? 'expand-all' : 'collapse-all'} size={12}/>
-          {allCollapsed ? '全部展开' : '全部折叠'}
-        </button>
-      </div>}
+        <div>
+          <IconButton icon="plus" label="新建分组" onClick={() => { setMenu(null); startGroup(); }}/>
+          {groups.size > 0 && <button type="button" onClick={toggleAll}>
+            <Icon name={allCollapsed ? 'expand-all' : 'collapse-all'} size={12}/>
+            {allCollapsed ? '全部展开' : '全部折叠'}
+          </button>}
+        </div>
+      </div>
+      {groupForm}
       {[...groups].map(([group, entries]) => {
         const collapseKey = group || '未分组';
         const expanded = !collapsed.has(collapseKey);
@@ -146,7 +156,9 @@ function SessionSidebar({
                 } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
                   event.preventDefault();
                   const entries = Array.from(event.currentTarget.querySelectorAll('button'));
-                  entries.find(entry => entry !== document.activeElement)?.focus();
+                  const current = entries.findIndex(entry => entry === document.activeElement);
+                  const step = event.key === 'ArrowDown' ? 1 : -1;
+                  entries[(current + step + entries.length) % entries.length]?.focus();
                 }
               }}>
               <button role="menuitem" autoFocus onClick={add}><Icon name="plus"/>新建会话到此分组</button>
@@ -154,9 +166,15 @@ function SessionSidebar({
                 event.currentTarget.closest('.group-heading')?.querySelector<HTMLButtonElement>('.group-label')?.focus();
                 toggle(); setMenu(null);
               }}><Icon name={expanded ? 'chevron' : 'down'}/>{expanded ? '折叠分组' : '展开分组'}</button>
+              <button role="menuitem" onClick={() => { setMenu(null); startGroup(group); }}><Icon name="edit"/>重命名分组</button>
+              <button className="error" role="menuitem" onClick={() => { setMenu(null); deleteGroup(group); }}><Icon name="trash"/>删除分组</button>
             </div>}
           </div>
-          {expanded && <div className="group-items">{entries.map(profile => <div key={profile.id} className={`profile-wrap ${selected === profile.id ? 'selected' : ''}`}>
+          {expanded && <div className="group-items">
+            {!entries.length && <div className="group-empty">
+              <span>暂无会话</span><button className="btn sm" type="button" onClick={add}>新建会话到此分组</button>
+            </div>}
+            {entries.map(profile => <div key={profile.id} className={`profile-wrap ${selected === profile.id ? 'selected' : ''}`}>
             <button className="profile-row" draggable onDragStart={event => drag(event, profile)} title={`双击连接 ${profile.name}`}
               onClick={() => setSelected(profile.id)} onDoubleClick={() => connect(profile)}
               onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); connect(profile); } }}
@@ -299,7 +317,10 @@ function Palette({ mode, left, commands, close, direct }: {
 }
 
 export function Workspace({ initial }: { initial: Bootstrap }) {
-  const [profiles, setProfiles] = useState(initial.profiles);
+  const [{ groups, profiles }, setCatalog] = useState<ProfileCatalog>(initial);
+  const profileWrite = useRef(false);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [groupForm, setGroupForm] = useState<{ from?: string; name: string; error?: string } | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState(() => new Set(preference<string[]>('collapsedGroups', [])));
   useEffect(() => { localStorage.setItem('terminal.collapsedGroups', JSON.stringify([...collapsedGroups])); }, [collapsedGroups]);
   const [tabs, setTabs] = useState<Tab[]>(() => {
@@ -323,6 +344,12 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
   const [renameValue, setRenameValue] = useState('');
   const [formError, setFormError] = useState('');
   const [message, setMessage] = useState('');
+  const [alwaysOnTop, setAlwaysOnTop] = useState<boolean | null>(null);
+  const [topmostPending, setTopmostPending] = useState(false);
+  const topmostBusy = useRef(false);
+  const [downloadDirectory, setDownloadDirectory] = useState<string | null>(null);
+  const [choosingDirectory, setChoosingDirectory] = useState(false);
+  const directoryPickerBusy = useRef(false);
   const { settings, save: saveSettings, adjustFont, flush: flushSettings } = useTerminalSettings(initial.settings, setMessage);
   const [saved, setSaved] = useState<SavedLayout[]>(() => preference<(SavedLayout | LegacyWorkspace)[]>('workspaces', [])
     .map(item => 'targets' in item ? item : { ...item, targets: item.profiles.map(id => id ? { profile: id } : null) }));
@@ -340,6 +367,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
   const setDrop = (value: Drop) => { dropTarget.current = value; renderDrop(value); };
   const [snippets, setSnippets] = useState<{ name: string; text: string }[]>(() => preference('snippets', []));
   const [keys, setKeys] = useState<Record<string, string>>(() => preference('keys', {}));
+  const topmostShortcut = shortcutBinding(keys, 'alwaysOnTop', defaultWindowTopmostShortcut);
   const addButton = useRef<HTMLButtonElement>(null);
   const drag = useRef<DragItem | null>(null);
   const tab = tabs.find(item => item.id === tabId) ?? tabs[0];
@@ -348,11 +376,46 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
   const activeState = useSyncExternalStore(activePane.subscribe, activePane.snapshot);
   const resolvedTheme = theme === 'system' ? systemTheme : theme;
 
+  const syncWindowTopmost = async (restore: boolean) => {
+    if (initial.hiddenSmoke || topmostBusy.current) return;
+    topmostBusy.current = true;
+    setTopmostPending(true);
+    try {
+      const saved = preference<unknown>('alwaysOnTop', null);
+      const enabled = restore ? (typeof saved === 'boolean' ? saved : undefined) : !(await bridge.windowAlwaysOnTop());
+      const actual = await bridge.windowAlwaysOnTop(enabled);
+      setAlwaysOnTop(actual);
+      if (!restore) localStorage.setItem('terminal.alwaysOnTop', JSON.stringify(actual));
+    } catch (reason) {
+      setMessage(`无法${restore ? '恢复' : '切换'}窗口置顶：${String(reason)}`);
+      setAlwaysOnTop(await bridge.windowAlwaysOnTop().catch(() => null));
+    } finally {
+      topmostBusy.current = false;
+      setTopmostPending(false);
+    }
+  };
+  const toggleWindowTopmost = () => { void syncWindowTopmost(false); };
+  const chooseDownloadDirectory = async () => {
+    if (directoryPickerBusy.current) return;
+    directoryPickerBusy.current = true;
+    setChoosingDirectory(true);
+    try {
+      const directory = await bridge.chooseDownloadDirectory();
+      if (directory !== null) setDownloadDirectory(directory);
+    } catch (reason) {
+      setMessage(`无法选择下载目录：${String(reason)}`);
+    } finally {
+      directoryPickerBusy.current = false;
+      setChoosingDirectory(false);
+    }
+  };
+
   useLayoutEffect(() => {
     selectedPane?.setSelected(true);
     return () => selectedPane?.setSelected(false);
   }, [selectedPane]);
   useEffect(() => { void bridge.ready(initial.hiddenSmoke).catch(reason => setMessage(String(reason))); }, []);
+  useEffect(() => { void syncWindowTopmost(true); }, []);
   useEffect(() => {
     const media = matchMedia('(prefers-color-scheme: dark)');
     const change = () => setSystemTheme(media.matches ? 'dark' : 'light');
@@ -440,6 +503,38 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     }).then(() => setMessage('已添加高亮规则')).catch(reason => setMessage(String(reason)));
   };
   const toggleDrawer = (kind: Drawer) => setDrawer(value => value === kind ? null : kind);
+  const writeProfiles = async (write: () => Promise<void>) => {
+    if (profileWrite.current) throw new Error('正在保存，请稍后重试');
+    profileWrite.current = true;
+    setProfileBusy(true);
+    try { await write(); }
+    finally { profileWrite.current = false; setProfileBusy(false); }
+  };
+  const startGroup = (from?: string) => {
+    if (!profileWrite.current) setGroupForm({ from, name: from ?? '' });
+  };
+  const closeGroup = () => {
+    if (!profileWrite.current) setGroupForm(null);
+  };
+  const editGroup = (edit: GroupEdit) => writeProfiles(async () => {
+    const next = await bridge.editGroup(edit);
+    setCatalog(next);
+    setCollapsedGroups(previous => {
+      const collapsed = new Set(previous);
+      collapsed.delete(edit.name);
+      if (edit.action === 'rename' && collapsed.delete(edit.from)) collapsed.add(edit.name);
+      return collapsed;
+    });
+    setGroupForm(current => edit.action !== 'delete' || current?.from === edit.name ? null : current);
+  });
+  const saveGroup = () => {
+    if (!groupForm || profileWrite.current) return;
+    const name = groupForm.name.trim();
+    if (groupForm.from === name) { closeGroup(); return; }
+    setGroupForm({ ...groupForm, error: undefined });
+    void editGroup(groupForm.from ? { action: 'rename', from: groupForm.from, name } : { action: 'create', name })
+      .catch(error => setGroupForm(current => current && { ...current, error: String(error) }));
+  };
   const beginRename = (item: Tab) => { setRenameValue(item.title); setRename(item.id); setMenu(null); };
   const endRename = (id: string) => {
     if (renameValue.trim()) patch(id, { title: renameValue.trim() });
@@ -478,12 +573,13 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     const { id, name, group: from } = item.profile;
     if (from === group) return;
     try {
-      const moved = await bridge.moveProfile(id, from, group);
-      if (moved) {
-        setProfiles(values => values.map(profile => profile.id === id && profile.group === from ? { ...profile, group } : profile));
-        setCollapsedGroups(previous => new Set([...previous].filter(value => value !== group)));
-        setMessage(`已将「${name}」移至「${group}」`);
-      }
+      await writeProfiles(async () => {
+        if (await bridge.moveProfile(id, from, group)) {
+          setCatalog(current => ({ ...current, profiles: current.profiles.map(profile => profile.id === id ? { ...profile, group } : profile) }));
+          setCollapsedGroups(previous => new Set([...previous].filter(value => value !== group)));
+          setMessage(`已将「${name}」移至「${group}」`);
+        }
+      });
     } catch (error) {
       setMessage(`移动会话失败：${String(error)}`);
     }
@@ -566,6 +662,9 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     ...snippets.map(item => ({ icon: 'terminal', title: item.name, detail: item.text, run: () => activePane.write(item.text) })),
     ...layouts.map(layout => ({ icon: layout.icon, title: layout.label, run: () => setLayout(layout.id) })),
     { icon: 'rows', title: '新建空白标签页', run: () => newTab() },
+    ...(!initial.hiddenSmoke ? [{
+      icon: 'pin', title: alwaysOnTop ? '取消窗口置顶' : '开启窗口置顶', detail: topmostShortcut, run: toggleWindowTopmost,
+    }] : []),
     ...(isWindows && activeState.status === 'connected' ? [{
       icon: 'close', title: '撤销此窗格的后台投递授权', run: () => {
         const instance = activePane.deliveryInstance();
@@ -589,6 +688,12 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     ];
     const action = shortcuts.find(([id, standard]) => (keys[id] ?? standard) === combination)?.[2];
     if (action) { event.preventDefault(); event.stopPropagation(); action(); return; }
+    if (!initial.hiddenSmoke && combination === topmostShortcut) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) toggleWindowTopmost();
+      return;
+    }
     const fontStep = event.key === '=' || event.key === '+' ? 1 : event.key === '-' ? -1 : event.key === '0' ? 'reset' : undefined;
     if ((event.ctrlKey || event.metaKey) && !event.altKey && (!event.shiftKey || event.key === '+')
       && fontStep !== undefined && event.target instanceof HTMLElement && event.target.closest('.terminal-host')) {
@@ -614,8 +719,10 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     }
     if (event.key === 'Escape') {
       if (document.querySelector('.terminal-context')) return;
+      if (event.target instanceof Element && event.target.closest('.group-menu')) return;
       if (palette) setPalette(null);
       else if (menu) setMenu(null);
+      else if (drawer === 'hosts' && groupForm) { event.preventDefault(); closeGroup(); }
       else if (log) setLog(null);
       else if (drawer && !pinned) setDrawer(null);
     }
@@ -652,7 +759,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
       { icon: 'close', title: '关闭', run: () => closeTabs([item]) },
     ];
   })() : menu?.sidebar ? [
-    { icon: 'folder', title: '新建分组', run: () => setModal({ type: 'save', focusGroup: true }) },
+    { icon: 'folder', title: '新建分组', run: () => startGroup() },
     { icon: 'plus', title: '新建主机', run: () => setModal({ type: 'save' }) },
   ] : [
     ...hostCommands.slice(0, 6), ...workspaceCommands,
@@ -718,7 +825,11 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
         event.stopPropagation();
         if (event.button === 0) void bridge.windowAction(event.detail === 2 ? 'maximize' : 'drag').catch(reason => setMessage(String(reason)));
       }}/>
-      <div className="caption">{(['minimize', 'maximize', 'close'] as const).map((action, index) => <button className={`cap-btn ${action}`} key={action}
+      <div className="caption">{!initial.hiddenSmoke && <button type="button" className="cap-btn window-topmost"
+        aria-label="窗口置顶" aria-pressed={alwaysOnTop ?? undefined} aria-keyshortcuts={topmostShortcut?.replace('Ctrl+', 'Control+')}
+        title={`窗口置顶${alwaysOnTop ? '（已开启）' : ''}${topmostShortcut ? ` · ${topmostShortcut}` : ''}`}
+        disabled={topmostPending} onClick={toggleWindowTopmost}><Icon name="pin" size={14}/></button>}
+      {(['minimize', 'maximize', 'close'] as const).map((action, index) => <button className={`cap-btn ${action}`} key={action}
         aria-label={['最小化窗口', '最大化或还原窗口', '关闭窗口'][index]} onClick={() => {
           const ready = action === 'close' ? flushSettings() : Promise.resolve();
           void ready.then(() => bridge.windowAction(action)).catch(reason => setMessage(String(reason)));
@@ -729,11 +840,25 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     </header>
     <div className="content">
       {drawer === 'hosts' && <aside className={`sidebar ${pinned ? '' : 'overlay'}`} aria-label="主机抽屉">
-        <SessionSidebar profiles={profiles} connect={profile => newTab(profileTarget(profile))}
+        <SessionSidebar profiles={profiles} groupNames={groups} connect={profile => newTab(profileTarget(profile))}
           edit={value => { setFormError(''); setModal(value); }}
           openBackgroundMenu={(x, y) => setMenu({ x, y, sidebar: true })}
           drag={(event, profile) => beginDrag(event, { kind: 'host', profile })} header={drawerHead()}
           collapsed={collapsedGroups} setCollapsed={setCollapsedGroups}
+          startGroup={startGroup} deleteGroup={name => {
+            void editGroup({ action: 'delete', name }).catch(error => setMessage(String(error)));
+          }}
+          groupForm={groupForm && <form className="sb-form" key={groupForm.from ?? ''} onSubmit={event => { event.preventDefault(); saveGroup(); }}>
+            <label className="sb-form-title" htmlFor="session-group-name">组名</label>
+            <input id="session-group-name" autoFocus maxLength={100} value={groupForm.name} readOnly={profileBusy}
+              onFocus={event => event.target.select()}
+              onChange={event => setGroupForm({ ...groupForm, name: event.target.value, error: undefined })}/>
+            {groupForm.error && <div className="error" role="alert">{groupForm.error}</div>}
+            <div className="sb-form-row">
+              <button className="btn sm" type="button" disabled={profileBusy} onClick={closeGroup}>取消</button>
+              <button className="btn sm primary" type="submit" disabled={profileBusy}>{groupForm.from ? '保存组名' : '创建分组'}</button>
+            </div>
+          </form>}
           dropGroup={drop && typeof drop === 'object' && 'group' in drop ? drop.group : undefined}
           dragOverGroup={groupDragOver} onDropGroup={groupDrop} dragLeaveGroup={(event, group) => {
             const current = dropTarget.current;
@@ -763,6 +888,9 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
         </SessionSidebar>
       </aside>}
       {tabs.flatMap(item => item.panes.map(pane => <FileDrawer key={pane.id} pane={pane} header={drawerHead} pinned={pinned}
+        downloadDirectory={downloadDirectory} choosingDirectory={choosingDirectory}
+        chooseDirectory={initial.directoryPickerAvailable ? chooseDownloadDirectory : undefined}
+        resetDirectory={() => setDownloadDirectory(null)}
         open={drawer === 'files' && pane === activePane} location={sftpLocation?.pane === pane ? sftpLocation : undefined} dropped={droppedFiles?.pane === pane ? droppedFiles : undefined}
         transferActive={(item, active) => setTransferPanes(values => {
           if (active === values.has(item)) return values;
@@ -906,22 +1034,27 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
       <ConnectionForm key={modal.type === 'direct' ? `direct-${modal.pane.id}` : `${modal.type}-${modal.profile?.id ?? ''}`}
         mode={modal.type} original={modal.type === 'direct' ? undefined : modal.profile}
         initialGroup={modal.type === 'direct' ? undefined : modal.group}
-        focusGroup={modal.type !== 'direct' && modal.focusGroup}
-        persistent={initial.persistentSecrets} profiles={profiles} close={() => setModal(null)}
+        persistent={initial.persistentSecrets} profiles={profiles} groups={groups}
+        close={() => { if (!profileWrite.current) setModal(null); }}
         submit={async (connection, group, edit) => {
           if (modal.type === 'direct') {
             launch(modal.pane, { connection: { ...connection, name: connection.name.trim() || connection.host }, secret: edit.action === 'replace' ? edit.value : undefined });
           } else {
             const profile = { ...connection, id: modal.type === 'edit' && modal.profile ? modal.profile.id : newId(), group, hasSecret: false };
-            setProfiles(await bridge.saveProfile(profile, edit, modal.type === 'duplicate' ? modal.profile?.id : undefined));
+            await writeProfiles(async () => {
+              setCatalog(await bridge.saveProfile(profile, edit, modal.type === 'duplicate' ? modal.profile?.id : undefined));
+            });
           }
           setModal(null);
         }}/>}
-    {modal?.type === 'delete' && <Dialog title="删除会话" close={() => setModal(null)}><div className="dialog-body">
+    {modal?.type === 'delete' && <Dialog title="删除会话" close={() => { if (!profileWrite.current) setModal(null); }}><div className="dialog-body">
       <p>删除「{modal.profile.name}」及其保存的凭据？</p>
       {formError && <p className="error" role="alert">{formError}</p>}
-      <div className="button-row"><button onClick={() => setModal(null)}>取消</button><button className="danger" onClick={() => {
-        void bridge.deleteProfile(modal.profile.id).then(next => { setProfiles(next); setModal(null); }).catch(error => setFormError(String(error)));
+      <div className="button-row"><button disabled={profileBusy} onClick={() => setModal(null)}>取消</button><button className="danger" disabled={profileBusy} onClick={() => {
+        void writeProfiles(async () => {
+          setCatalog(await bridge.deleteProfile(modal.profile.id));
+          setModal(null);
+        }).catch(error => setFormError(String(error)));
       }}>删除会话</button></div>
     </div></Dialog>}
     {!initial.hiddenSmoke && navigator.userAgent.includes('Windows') && <DeliveryAuthorization tabs={tabs}/>}

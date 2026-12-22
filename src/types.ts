@@ -13,6 +13,11 @@ export interface Profile extends Connection {
   group: string;
   hasSecret: boolean;
 }
+export interface ProfileCatalog {
+  groups: string[];
+  profiles: Profile[];
+}
+export type GroupEdit = { action: 'create' | 'delete'; name: string } | { action: 'rename'; from: string; name: string };
 export type SecretEdit = { action: 'keep' | 'clear' } | { action: 'replace'; value: string };
 export type Target = { connection: Connection; savedId?: string; secret?: string; skipStored?: boolean; local?: 'powershell' | 'wsl' };
 
@@ -46,10 +51,10 @@ export interface UpdateSnapshot {
   information: string | null;
   releases: string | null;
 }
-export interface Bootstrap {
-  profiles: Profile[];
+export interface Bootstrap extends ProfileCatalog {
   settings: Settings;
   persistentSecrets: boolean;
   hiddenSmoke?: boolean;
+  directoryPickerAvailable: boolean;
   update: UpdateSnapshot;
 }

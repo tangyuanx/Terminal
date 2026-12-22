@@ -12,7 +12,7 @@ const update: UpdateSnapshot = {
   stage: null, available: true, information: null, releases: 'https://github.com/tangyuanx/Terminal/releases',
 };
 const initial: Bootstrap = {
-  profiles, persistentSecrets: true, update,
+  profiles, groups: [], persistentSecrets: true, directoryPickerAvailable: true, update,
   settings: {
     fontSize: 13,
     logs: { enabled: true, stripAnsi: true, timestamps: false, rotateMb: 50, directory: '' },
@@ -29,6 +29,7 @@ const initial: Bootstrap = {
 export async function fixture(page: Page, options: {
   hostKey?: boolean; updateFailures?: boolean; unavailable?: boolean; shellOutput?: string; holdSettingsSave?: boolean;
   stalePassword?: string; releaseNotes?: string; holdClipboard?: boolean; profiles?: Profile[];
+  failTopmost?: boolean; delivery?: boolean;
 } = {}) {
   await page.addInitScript(({ initial, options }) => {
     if (!localStorage.getItem('terminal.theme')) localStorage.setItem('terminal.theme', JSON.stringify('dark'));
@@ -38,7 +39,16 @@ export async function fixture(page: Page, options: {
     const savedProfiles = localStorage.getItem('fixture.profiles');
     if (savedProfiles) state.profiles = JSON.parse(savedProfiles);
     else if (options.profiles) state.profiles = options.profiles;
-    const storeProfiles = () => localStorage.setItem('fixture.profiles', JSON.stringify(state.profiles));
+    const normalizeGroup = (name: string) => name.trim() === '未分组' ? '' : name.trim();
+    const savedGroups = localStorage.getItem('fixture.groups');
+    state.profiles.forEach(profile => { profile.group = normalizeGroup(profile.group); });
+    state.groups = [...new Set([...(savedGroups ? JSON.parse(savedGroups) as string[] : []).map(normalizeGroup),
+      ...state.profiles.map(profile => profile.group)])];
+    const storeProfiles = () => {
+      localStorage.setItem('fixture.profiles', JSON.stringify(state.profiles));
+      localStorage.setItem('fixture.groups', JSON.stringify(state.groups));
+      return structuredClone({ profiles: state.profiles, groups: state.groups });
+    };
     if (options.unavailable) {
       state.update.available = false;
       state.update.information = '自动更新未启用，缺少签名公钥。可在 GitHub Releases 查看发布。';
@@ -56,18 +66,44 @@ export async function fixture(page: Page, options: {
       offer?: boolean; host: string; name: string; user: string;
     }>();
     const calls: { cmd: string; params: Record<string, any> }[] = [];
+    const deliveryEvents = new Map<string, number>();
+    const deliveryGrants = new Set<string>();
+    let deliveryTicket: { ticket: string; instance: string; captured: boolean } | undefined;
     let releaseSettingsSave = () => {};
     const heldSave = options.holdSettingsSave ? new Promise<void>(resolve => { releaseSettingsSave = resolve; }) : undefined;
     let firstSettingsSave = true;
     const fixture = {
       calls, update, releaseSettingsSave, failDownload: options.updateFailures ? 1 : 0,
-      failInstall: options.updateFailures ? 1 : 0, failMove: false, updatedPassword: false,
+      failInstall: options.updateFailures ? 1 : 0, failMove: false, failGroupEdit: false, updatedPassword: false,
+      downloadDirectory: null as string | null, failSftpDownload: false, alwaysOnTop: false, failTopmost: options.failTopmost,
     };
     Object.assign(window, { terminalFixture: fixture });
     const emit = (id: string, message: unknown) => {
       const conversation = conversations.get(id);
       if (conversation) callbacks.get(conversation.event)?.({ index: conversation.index++, message });
     };
+    if (options.delivery) {
+      if (!navigator.userAgent.includes('Windows')) {
+        Object.defineProperty(navigator, 'userAgent', { value: navigator.userAgent + ' Windows' });
+      }
+      Object.assign(window, { __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} } });
+      Object.assign(fixture, {
+        deliveryHit(point: { x: number; y: number }, ticket: string, instance?: string) {
+          deliveryTicket = instance ? { ticket, instance, captured: false } : undefined;
+          const event = 'tools-delivery-hit';
+          const id = deliveryEvents.get(event);
+          if (id !== undefined) callbacks.get(id)?.({ event, id, payload: {
+            ticket, x: point.x * devicePixelRatio, y: point.y * devicePixelRatio, app: 'tools-workbench.exe', pid: 42,
+          } });
+        },
+        deliveryGranted(instance: string) { return deliveryGrants.has(instance); },
+        closeDeliverySession(instance: string) {
+          emit(instance, { type: 'closed', error: false, message: '连接已断开' });
+          conversations.delete(instance);
+          deliveryGrants.delete(instance);
+        },
+      });
+    }
     const output = (id: string, value: string) => emit(id, { type: 'output', bytes: Array.from(new TextEncoder().encode(value)) });
     const authenticate = (id: string) => {
       const conversation = conversations.get(id);
@@ -156,6 +192,33 @@ export async function fixture(page: Page, options: {
               { text: line.slice(keyword.index + keyword[0].length), color: null }];
           });
           case 'desktop_ready': case 'window_action': case 'open_terminal_url': return;
+          case 'plugin:event|listen':
+            if (!options.delivery) throw new Error('Fixture events unavailable');
+            deliveryEvents.set(params.event, params.handler);
+            return params.handler;
+          case 'plugin:event|unlisten':
+            deliveryEvents.delete(params.event);
+            callbacks.delete(params.eventId);
+            return;
+          case 'tools_delivery_capture':
+            if (!deliveryTicket || deliveryTicket.ticket !== params.ticket || deliveryTicket.instance !== params.instance
+              || deliveryTicket.captured || !conversations.has(params.instance)) return false;
+            deliveryTicket.captured = true;
+            return true;
+          case 'tools_delivery_answer':
+            if (deliveryTicket?.ticket !== params.ticket) return;
+            if (params.approved && deliveryTicket.captured && conversations.has(deliveryTicket.instance)) {
+              deliveryGrants.add(deliveryTicket.instance);
+            }
+            deliveryTicket = undefined;
+            return;
+          case 'tools_delivery_revoke': return deliveryGrants.delete(params.instance);
+          case 'window_always_on_top':
+            if (typeof params.enabled === 'boolean') {
+              if (fixture.failTopmost) throw new Error('fixture window unavailable');
+              fixture.alwaysOnTop = params.enabled;
+            }
+            return fixture.alwaysOnTop;
           case 'local_start':
             conversations.set(params.id, { event: params.events.id, index: 0, host: 'local', name: 'Shell', user: 'fixture' });
             shell(params.id);
@@ -173,10 +236,12 @@ export async function fixture(page: Page, options: {
             uploads.delete(params.transfer);
             return;
           }
+          case 'sftp_choose_download_directory': return fixture.downloadDirectory;
           case 'sftp_download': {
+            if (fixture.failSftpDownload) throw new Error('fixture download directory unavailable');
             const data = new TextEncoder().encode(files.get(params.path) ?? '');
             callbacks.get(params.progress.id)?.({ index: 0, message: { transferred: data.length, total: data.length } });
-            return '/fixtures/Downloads/' + params.path.split('/').at(-1);
+            return `${params.directory ?? '/fixtures/Downloads'}/${params.path.split('/').at(-1)}`;
           }
           case 'sftp_request': {
             const request = params.request;
@@ -191,25 +256,46 @@ export async function fixture(page: Page, options: {
             return { kind: 'done' };
           }
           case 'save_profile': {
-            const profile = { ...params.profile };
+            const profile: Profile = { ...params.profile, group: normalizeGroup(params.profile.group) };
             const existing = state.profiles.find(item => item.id === (params.source ?? profile.id));
             profile.hasSecret = params.secret.action === 'replace' || params.secret.action === 'keep' && Boolean(existing?.hasSecret);
-            state.profiles = [...state.profiles.filter(item => item.id !== profile.id), profile];
-            storeProfiles();
-            return structuredClone(state.profiles);
+            const index = state.profiles.findIndex(item => item.id === profile.id);
+            if (index === -1) state.profiles.push(profile);
+            else state.profiles[index] = profile;
+            if (!state.groups.includes(profile.group)) state.groups.push(profile.group);
+            return storeProfiles();
           }
           case 'delete_profile':
             state.profiles = state.profiles.filter(item => item.id !== params.id);
-            storeProfiles();
-            return structuredClone(state.profiles);
+            return storeProfiles();
           case 'move_profile': {
             const profile = state.profiles.find(item => item.id === params.id);
             if (fixture.failMove || !profile || profile.group !== params.from) throw new Error('会话分组已更改，请重试');
             if (profile.group === params.to) return false;
-            if (!state.profiles.some(item => item.group === params.to)) throw new Error('目标分组已不存在');
+            if (!params.to || !state.groups.includes(params.to)) throw new Error('目标分组已不存在');
             profile.group = params.to;
             storeProfiles();
             return true;
+          }
+          case 'edit_group': {
+            if (fixture.failGroupEdit) throw new Error('保存分组失败');
+            const { action, name: input, from } = params.edit;
+            const name = normalizeGroup(input);
+            if (action === 'delete') {
+              if (!name || !state.groups.includes(name)) throw new Error('分组已不存在');
+              if (state.profiles.some(profile => profile.group === name)) throw new Error('请先将会话移到其他分组或未分组');
+              state.groups = state.groups.filter(group => group !== name);
+            } else {
+              if (!name) throw new Error('请输入组名，不能使用「未分组」');
+              if (state.groups.includes(name)) throw new Error('分组名称已存在');
+              if (action === 'rename') {
+                const index = state.groups.indexOf(from);
+                if (index === -1) throw new Error('分组已不存在');
+                state.groups[index] = name;
+                state.profiles.forEach(profile => { if (profile.group === from) profile.group = name; });
+              } else state.groups.push(name);
+            }
+            return storeProfiles();
           }
           case 'save_settings':
             if (firstSettingsSave) {
@@ -265,7 +351,10 @@ export async function fixture(page: Page, options: {
           case 'ssh_input':
             output(params.id, new TextDecoder().decode(Uint8Array.from(params.bytes)));
             return;
-          case 'ssh_close': conversations.delete(params.id); return;
+          case 'ssh_close':
+            conversations.delete(params.id);
+            deliveryGrants.delete(params.id);
+            return;
           case 'ssh_highlight': case 'ssh_resize': return;
           case 'clipboard_read':
             if (!options.holdClipboard) return clipboard;

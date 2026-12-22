@@ -448,6 +448,202 @@ test('SFTP drawer uses connected session and exposes list, preview, transfer and
 
 });
 
+test('SFTP download directory applies to row and preview downloads and can be reset', async ({ page }) => {
+  await fixture(page);
+  await connect(page);
+  await page.getByRole('button', { name: '文件传输侧栏' }).click();
+  const drawer = files(page);
+  const choose = drawer.getByRole('button', { name: '选择本地下载目录' });
+  const directory = 'D:/文件/Terminal downloads';
+  const row = drawer.locator('.sftp-row').filter({ hasText: 'gateway.conf' });
+  await expect(drawer.getByText('系统下载目录', { exact: true })).toBeVisible();
+  await row.hover();
+  await row.getByRole('button', { name: '下载 gateway.conf' }).click();
+  await expect(drawer.getByText('已下载到 /fixtures/Downloads/gateway.conf')).toBeVisible();
+
+  await page.evaluate(path => { (window as any).terminalFixture.downloadDirectory = path; }, directory);
+  await choose.click();
+  await expect(drawer.getByText(directory, { exact: true })).toBeVisible();
+  expect(await commands(page, 'sftp_download')).toHaveLength(1);
+  await row.hover();
+  await row.getByRole('button', { name: '下载 gateway.conf' }).click();
+  await expect(drawer.getByText(`已下载到 ${directory}/gateway.conf`)).toBeVisible();
+
+  await drawer.getByRole('button', { name: /README.md/ }).click();
+  const preview = page.getByRole('dialog', { name: '远端文件预览' });
+  await preview.getByRole('button', { name: '下载', exact: true }).click();
+  await preview.getByRole('button', { name: '关闭文件预览' }).click();
+  await expect(drawer.getByText(`已下载到 ${directory}/README.md`)).toBeVisible();
+
+  await drawer.getByRole('button', { name: '使用默认下载目录' }).click();
+  await expect(drawer.getByText('系统下载目录', { exact: true })).toBeVisible();
+  await row.hover();
+  await row.getByRole('button', { name: '下载 gateway.conf' }).click();
+  await expect(drawer.getByText('已下载到 /fixtures/Downloads/gateway.conf')).toBeVisible();
+  expect((await commands(page, 'sftp_download')).map(entry => [entry.params.path, entry.params.directory])).toEqual([
+    ['/home/ops/gateway.conf', null], ['/home/ops/gateway.conf', directory],
+    ['/home/ops/README.md', directory], ['/home/ops/gateway.conf', null],
+  ]);
+});
+
+test('SFTP download directory cancellation keeps the current destination and queues nothing', async ({ page }) => {
+  await fixture(page);
+  await connect(page);
+  await page.getByRole('button', { name: '文件传输侧栏' }).click();
+  const drawer = files(page);
+  const choose = drawer.getByRole('button', { name: '选择本地下载目录' });
+
+  await choose.click();
+  await expect(choose).toBeEnabled();
+  await expect(drawer.getByText('系统下载目录', { exact: true })).toBeVisible();
+  expect(await commands(page, 'sftp_download')).toHaveLength(0);
+  await page.evaluate(() => { (window as any).terminalFixture.downloadDirectory = 'D:/Downloads'; });
+  await choose.click();
+  await expect(drawer.getByText('D:/Downloads', { exact: true })).toBeVisible();
+  await page.evaluate(() => { (window as any).terminalFixture.downloadDirectory = null; });
+  await choose.click();
+  await expect(choose).toBeEnabled();
+  await expect(drawer.getByText('D:/Downloads', { exact: true })).toBeVisible();
+  expect(await commands(page, 'sftp_choose_download_directory')).toHaveLength(3);
+  expect(await commands(page, 'sftp_download')).toHaveLength(0);
+  await expect(drawer.locator('.sftp-queue')).toHaveCount(0);
+
+  await page.evaluate(() => { (window as any).terminalFixture.failSftpDownload = true; });
+  const row = drawer.locator('.sftp-row').filter({ hasText: 'gateway.conf' });
+  await row.hover();
+  await row.getByRole('button', { name: '下载 gateway.conf' }).click();
+  await expect(drawer.locator('.sftp-queue')).toContainText('fixture download directory unavailable');
+  await expect(drawer.getByText(/已下载到/)).toHaveCount(0);
+});
+
+test('window topmost shares native state across titlebar, palette and shortcut and restores it', async ({ page }) => {
+  await fixture(page);
+  const button = page.getByRole('button', { name: '窗口置顶', exact: true });
+  const mutations = async () => (await commands(page, 'window_always_on_top')).map(entry => entry.params.enabled)
+    .filter(enabled => typeof enabled === 'boolean');
+  await expect(button).toHaveAttribute('aria-pressed', 'false');
+  await button.focus();
+  await page.keyboard.press('Space');
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+
+  await page.keyboard.press('Control+Shift+P');
+  const palette = page.getByRole('dialog', { name: '命令面板' });
+  await palette.getByRole('textbox').fill('窗口置顶');
+  await palette.getByRole('button', { name: /取消窗口置顶/ }).click();
+  await expect(button).toHaveAttribute('aria-pressed', 'false');
+  await connect(page);
+  await pane(page, 1).locator('.xterm-screen').click();
+  await page.keyboard.press('Control+Shift+F12');
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+  expect(await mutations()).toEqual([true, false, true]);
+  expect(await commands(page, 'ssh_input')).toHaveLength(0);
+  expect(await commands(page, 'window_action')).toHaveLength(0);
+
+  await page.reload();
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+  expect(await mutations()).toEqual([true]);
+  await page.keyboard.press('Control+Shift+F12');
+  await expect(button).toHaveAttribute('aria-pressed', 'false');
+  await page.reload();
+  await expect(button).toHaveAttribute('aria-pressed', 'false');
+  expect(await mutations()).toEqual([false]);
+});
+
+test('window topmost reports refused changes during restoration and from the titlebar', async ({ page }) => {
+  await page.addInitScript(() => { localStorage.setItem('terminal.alwaysOnTop', 'true'); });
+  await fixture(page, { failTopmost: true });
+  const button = page.getByRole('button', { name: '窗口置顶', exact: true });
+  await expect(page.getByText(/无法恢复窗口置顶/)).toBeVisible();
+  await expect(button).toHaveAttribute('aria-pressed', 'false');
+  await button.click();
+  await expect(page.getByText(/无法切换窗口置顶/)).toBeVisible();
+  await expect(button).toHaveAttribute('aria-pressed', 'false');
+  expect(await page.evaluate(() => localStorage.getItem('terminal.alwaysOnTop'))).toBe('true');
+  expect((await commands(page, 'window_always_on_top')).filter(entry => entry.params.enabled === true)).toHaveLength(2);
+});
+
+test('window topmost default shortcut leaves an existing user binding intact', async ({ page }) => {
+  await page.addInitScript(() => { localStorage.setItem('terminal.keys', JSON.stringify({ commands: 'Ctrl+Shift+F12' })); });
+  await fixture(page);
+  const button = page.getByRole('button', { name: '窗口置顶', exact: true });
+  await expect(button).toHaveAttribute('aria-pressed', 'false');
+  await expect(button).not.toHaveAttribute('aria-keyshortcuts', /./);
+  await page.keyboard.press('Control+Shift+F12');
+  await expect(page.getByRole('dialog', { name: '命令面板' })).toBeVisible();
+  expect((await commands(page, 'window_always_on_top')).map(entry => entry.params.enabled)).toEqual([null]);
+});
+
+async function deliveryHit(page: Page, ticket: string, instance?: string) {
+  await expect.poll(async () => (await commands(page, 'plugin:event|listen')).some(call => call.params.event === 'tools-delivery-hit')).toBe(true);
+  const screen = pane(page, 1).locator('.xterm-screen');
+  await expect(screen).toBeVisible();
+  const box = (await screen.boundingBox())!;
+  await page.evaluate(({ point, ticket, instance }) => (window as any).terminalFixture.deliveryHit(point, ticket, instance),
+    { point: { x: box.x + box.width / 2, y: box.y + box.height / 2 }, ticket, instance });
+}
+
+test('delivery authorization binds directly after capture and revokes only the captured instance', async ({ page }) => {
+  await fixture(page, { delivery: true });
+  await connect(page);
+  const instance = (await commands(page, 'ssh_start'))[0].params.id;
+  const dialog = page.getByRole('dialog', { name: '允许三级包后台投递' });
+  const answers = async () => (await commands(page, 'tools_delivery_answer')).map(entry => entry.params);
+  const granted = () => page.evaluate(id => (window as any).terminalFixture.deliveryGranted(id), instance);
+
+  await deliveryHit(page, 'uncaptured');
+  await expect.poll(answers).toEqual([{ ticket: 'uncaptured', approved: false }]);
+  await expect(dialog).toHaveCount(0);
+  await deliveryHit(page, 'valid', instance);
+  await expect(dialog).toHaveCount(0);
+  expect((await commands(page, 'tools_delivery_capture')).at(-1)?.params).toMatchObject({ ticket: 'valid', instance });
+  await expect.poll(granted).toBe(true);
+  expect(await answers()).toEqual([{ ticket: 'uncaptured', approved: false }, { ticket: 'valid', approved: true }]);
+
+  await page.keyboard.press('Control+Shift+P');
+  const palette = page.getByRole('dialog', { name: '命令面板' });
+  await palette.getByRole('textbox').fill('撤销此窗格的后台投递授权');
+  await palette.getByRole('button', { name: '撤销此窗格的后台投递授权' }).click();
+  await expect(page.getByText('已撤销此窗格的后台投递授权', { exact: true })).toBeVisible();
+  expect((await commands(page, 'tools_delivery_revoke')).map(call => call.params)).toEqual([{ instance }]);
+  expect(await granted()).toBe(false);
+  expect(await commands(page, 'ssh_input')).toHaveLength(0);
+});
+
+test('delivery authorization fails closed on disconnect, reconnect and pane closure', async ({ page }) => {
+  await fixture(page, { delivery: true });
+  await connect(page);
+  const original = (await commands(page, 'ssh_start'))[0].params.id;
+  const dialog = page.getByRole('dialog', { name: '允许三级包后台投递' });
+  const answers = async () => (await commands(page, 'tools_delivery_answer')).map(entry => entry.params);
+  const granted = (id: string) => page.evaluate(instance => (window as any).terminalFixture.deliveryGranted(instance), id);
+  await deliveryHit(page, 'before-disconnect', original);
+  await expect(dialog).toHaveCount(0);
+  await expect.poll(() => granted(original)).toBe(true);
+  await page.evaluate(id => (window as any).terminalFixture.closeDeliverySession(id), original);
+  await expect.poll(() => granted(original)).toBe(false);
+  await pane(page, 1).getByRole('button', { name: /重新连接/ }).click();
+  await expect(page.getByText('SSH 已连接', { exact: true })).toBeVisible();
+  const replacement = (await commands(page, 'ssh_start')).at(-1)?.params.id;
+  expect(replacement).toBeTruthy();
+  expect(replacement).not.toBe(original);
+  await deliveryHit(page, 'wrong-instance', original);
+  await expect.poll(answers).toHaveLength(2);
+  expect((await answers()).at(-1)).toEqual({ ticket: 'wrong-instance', approved: false });
+  await expect(dialog).toHaveCount(0);
+
+  await deliveryHit(page, 'replacement', replacement);
+  await expect.poll(() => granted(replacement)).toBe(true);
+  expect(await granted(original)).toBe(false);
+  await page.keyboard.press('Control+Shift+P');
+  const palette = page.getByRole('dialog', { name: '命令面板' });
+  await palette.getByRole('textbox').fill('左右分屏');
+  await palette.getByRole('button', { name: '左右分屏' }).click();
+  await pane(page, 1).getByRole('button', { name: '关闭窗格' }).click();
+  await expect.poll(async () => (await commands(page, 'ssh_close')).some(call => call.params.id === replacement)).toBe(true);
+  expect(await granted(replacement)).toBe(false);
+  expect(await commands(page, 'ssh_input')).toHaveLength(0);
+});
+
 test('saved profiles and workspaces restore layout through independent sessions', async ({ page }) => {
   await fixture(page);
   await page.getByRole('button', { name: '主机侧栏' }).click();
@@ -779,13 +975,14 @@ test('host sidebar renders compact local launchers and themed session cards', as
 
 test('host sidebar collapses and expands named and ungrouped sessions across reloads', async ({ page }) => {
   const profile: Profile = {
-    id: 'production', name: '生产主机', group: '生产', host: 'production.example',
+    id: 'production', name: '生产主机', group: ' 生产 ', host: 'production.example',
     username: 'ops', port: 22, auth: 'password', keyPath: '', hasSecret: true,
   };
   await fixture(page, { profiles: [
     profile,
-    { ...profile, id: 'development', name: '开发主机', group: '开发', host: 'development.example' },
     { ...profile, id: 'ungrouped', name: '独立主机', group: '', host: 'standalone.example' },
+    { ...profile, id: 'development', name: '开发主机', group: '开发', host: 'development.example' },
+    { ...profile, id: 'legacy-ungrouped', name: '旧版独立主机', group: ' 未分组 ', host: 'legacy.example' },
   ] });
   const openHosts = page.getByRole('button', { name: '主机侧栏' });
   await openHosts.click();
@@ -796,8 +993,12 @@ test('host sidebar collapses and expands named and ungrouped sessions across rel
   const groups = hosts.locator('.group-label');
   const rows = hosts.locator('.profile-row');
 
-  await expect(rows).toHaveCount(3);
-  await hosts.getByRole('button', { name: /^未分组\s+1$/ }).click();
+  await expect(rows).toHaveCount(4);
+  await expect(groups.locator('.group-title')).toHaveText(['生产', '未分组', '开发']);
+  const ungrouped = hosts.getByRole('button', { name: /^未分组\s+2$/ });
+  await ungrouped.click({ button: 'right' });
+  await expect(hosts.getByRole('menu', { name: '管理分组 未分组' })).toHaveCount(0);
+  await ungrouped.click();
   await expect(rows).toHaveCount(2);
   await expect(collapseAll).toBeVisible();
   await collapseAll.click();
@@ -810,12 +1011,12 @@ test('host sidebar collapses and expands named and ungrouped sessions across rel
   await openHosts.click();
   await expect(expandAll).toBeVisible();
   await expandAll.press('Enter');
-  await expect(rows).toHaveCount(3);
+  await expect(rows).toHaveCount(4);
   await expect(hosts.locator('.group-label[aria-expanded=true]')).toHaveCount(3);
   await expect(collapseAll).toBeVisible();
   await page.reload();
   await openHosts.click();
-  await expect(rows).toHaveCount(3);
+  await expect(rows).toHaveCount(4);
   await expect(groups).toHaveCount(3);
   await expect(collapseAll).toBeVisible();
 });
@@ -840,7 +1041,7 @@ test('an empty host sidebar opens the background menu without group folding cont
   await expect(add.getByRole('combobox', { name: '分组' })).toHaveValue('');
 });
 
-test('host sidebar background menu creates a group through the saved session form', async ({ page }) => {
+test('host sidebar background and toolbar create standalone groups that survive reload', async ({ page }) => {
   await fixture(page);
   const openHosts = page.getByRole('button', { name: '主机侧栏' });
   await openHosts.click();
@@ -875,23 +1076,47 @@ test('host sidebar background menu creates a group through the saved session for
   await expect(newGroup).toBeVisible();
   await newGroup.click();
 
-  const add = page.getByRole('dialog', { name: '新建会话' });
-  const group = add.getByRole('combobox', { name: '分组' });
+  const group = hosts.getByRole('textbox', { name: '组名' });
   await expect(group).toBeFocused();
   await group.fill('  临时分组  ');
-  await add.getByLabel('会话名称').fill('新增主机');
-  await add.getByLabel('主机', { exact: true }).fill('new-group.example');
-  await add.getByLabel('用户名').fill('fixture');
-  await add.getByRole('button', { name: '保存会话' }).click();
-  const created = hosts.getByRole('button', { name: /^临时分组\s+1$/ });
+  await group.press('Enter');
+  const created = hosts.getByRole('button', { name: /^临时分组\s+0$/ });
   await expect(created).toBeVisible();
-  expect((await commands(page, 'save_profile')).at(-1)?.params.profile.group).toBe('临时分组');
+  await expect(hosts.getByText('暂无会话', { exact: true })).toBeVisible();
+
+  const toolbar = hosts.getByRole('button', { name: '新建分组', exact: true });
+  await toolbar.click();
+  await expect(group).toBeFocused();
+  await group.fill('取消的分组');
+  await group.press('Escape');
+  await expect(group).toBeHidden();
+  await expect(hosts).toBeVisible();
+  await toolbar.click();
+  for (const [name, error] of [['   ', '请输入组名'], [' 未分组 ', '不能使用「未分组」'], [' 生产环境 ', '分组名称已存在'], [' 临时分组 ', '分组名称已存在']]) {
+    await group.fill(name);
+    await group.press('Enter');
+    await expect(hosts.getByRole('alert')).toContainText(error);
+  }
+  await group.fill('工具栏分组');
+  await hosts.getByRole('button', { name: '创建分组' }).click();
+  const secondGroup = hosts.getByRole('button', { name: /^工具栏分组\s+0$/ });
+  await expect(secondGroup).toBeVisible();
+  await expect(page.getByRole('dialog', { name: '新建会话' })).toHaveCount(0);
+  expect(await commands(page, 'save_profile')).toHaveLength(0);
+  await created.click();
+
   await page.reload();
   await openHosts.click();
-  await expect(created).toBeVisible();
+  await expect(cards.locator('.group-title')).toHaveText(['生产环境', '开发与测试', '临时分组', '工具栏分组']);
+  await expect(created).toHaveAttribute('aria-expanded', 'false');
+  await expect(secondGroup).toHaveAttribute('aria-expanded', 'true');
+  await hosts.getByRole('button', { name: '全部折叠' }).click();
+  await expect(hosts.locator('.group-label[aria-expanded=false]')).toHaveCount(4);
+  await hosts.getByRole('button', { name: '全部展开' }).click();
+  await expect(hosts.locator('.group-label[aria-expanded=true]')).toHaveCount(4);
 });
 
-test('saved group combobox and both group creation entry points', async ({ page }) => {
+test('saved group combobox and both group session creation entry points', async ({ page }) => {
   await fixture(page);
   await page.getByRole('button', { name: '主机侧栏' }).click();
   const hosts = sidebar(page);
@@ -959,6 +1184,41 @@ test('saved group combobox and both group creation entry points', async ({ page 
   await expect(development).toHaveAttribute('aria-expanded', 'true');
 });
 
+test('standalone empty groups are selectable when creating and editing sessions', async ({ page }) => {
+  await fixture(page, { profiles: [] });
+  await page.getByRole('button', { name: '主机侧栏' }).click();
+  const hosts = sidebar(page);
+  for (const name of ['候选甲', '候选乙']) {
+    await hosts.getByRole('button', { name: '新建分组', exact: true }).click();
+    const input = hosts.getByRole('textbox', { name: '组名' });
+    await input.fill(name);
+    await input.press('Enter');
+    await expect(hosts.getByRole('button', { name: `${name} 0` })).toBeVisible();
+  }
+  const first = hosts.locator('.session-group').filter({ hasText: '候选甲' });
+  const second = hosts.locator('.session-group').filter({ hasText: '候选乙' });
+  await first.getByRole('button', { name: '新建会话到此分组', exact: true }).click();
+  const add = page.getByRole('dialog', { name: '新建会话' });
+  const group = add.getByRole('combobox', { name: '分组' });
+  await expect(group).toHaveValue('候选甲');
+  await group.click();
+  await expect(add.getByRole('option').filter({ hasText: '候选' })).toHaveText(['候选甲', '候选乙']);
+  await add.getByRole('option', { name: '候选乙' }).click();
+  await add.getByLabel('会话名称').fill('候选主机');
+  await add.getByLabel('主机', { exact: true }).fill('group-choice.example');
+  await add.getByLabel('用户名').fill('fixture');
+  await add.getByRole('button', { name: '保存会话' }).click();
+  const host = second.getByRole('button', { name: /候选主机 fixture/ });
+  await host.click({ button: 'right' });
+  await second.getByRole('button', { name: '编辑', exact: true }).click();
+  const edit = page.getByRole('dialog', { name: '编辑会话' });
+  await edit.getByRole('combobox', { name: '分组' }).click();
+  await edit.getByRole('option', { name: '候选甲' }).click();
+  await edit.getByRole('button', { name: '保存会话' }).click();
+  await expect(first.getByRole('button', { name: /候选主机 fixture/ })).toBeVisible();
+  await expect(second.getByRole('button', { name: '候选乙 0' })).toBeVisible();
+});
+
 test('sidebar group drops move saved metadata and keep terminal drag targets independent', async ({ page }) => {
   await fixture(page);
   await connect(page);
@@ -967,10 +1227,16 @@ test('sidebar group drops move saved metadata and keep terminal drag targets ind
   const group = (name: string) => hosts.locator('.session-group').filter({ has: page.getByRole('button', { name: new RegExp(`^${name}\\s+\\d+$`) }) });
   const production = group('生产环境');
   const development = group('开发与测试');
+  const empty = group('拖拽目标');
   const header = (parent: Locator) => parent.locator('.group-label');
   const gateway = (parent: Locator) => parent.getByRole('button', { name: /生产网关 ops/ });
   const api = (parent: Locator) => parent.getByRole('button', { name: /API 服务 deploy/ });
   const logs = development.getByRole('button', { name: /日志节点 ops/ });
+  await hosts.getByRole('button', { name: '新建分组', exact: true }).click();
+  const groupName = hosts.getByRole('textbox', { name: '组名' });
+  await groupName.fill('拖拽目标');
+  await groupName.press('Enter');
+  await expect(header(empty)).toHaveText('拖拽目标0');
   await header(development).click();
 
   const source = (await gateway(production).boundingBox())!;
@@ -1013,23 +1279,96 @@ test('sidebar group drops move saved metadata and keep terminal drag targets ind
   await expect(hosts.locator('.group-drop')).toHaveCount(0);
   expect(await commands(page, 'move_profile')).toHaveLength(2);
 
-  await api(production).dragTo(logs);
-  await expect(api(development)).toBeVisible();
-  await expect(production).toHaveCount(0);
+  await api(production).dragTo(header(empty));
+  await expect(api(empty)).toBeVisible();
+  await expect(header(production)).toHaveText('生产环境0');
   await gateway(development).dragTo(logs);
   expect(await commands(page, 'move_profile')).toHaveLength(3);
   expect(await commands(page, 'save_profile')).toHaveLength(0);
   await page.reload();
   await page.getByRole('button', { name: '主机侧栏' }).click();
   await expect(gateway(development)).toBeVisible();
-  await expect(api(development)).toBeVisible();
+  await expect(api(empty)).toBeVisible();
+  await expect(header(production)).toHaveText('生产环境0');
 
   const transfer = await page.evaluateHandle(() => new DataTransfer());
-  await api(development).dispatchEvent('dragstart', { dataTransfer: transfer });
+  await api(empty).dispatchEvent('dragstart', { dataTransfer: transfer });
   await page.locator('.titlebar').dispatchEvent('dragover', { dataTransfer: transfer });
   await expect(page.getByText('松开以打开独立标签页')).toBeVisible();
   await page.locator('.titlebar').dispatchEvent('drop', { dataTransfer: transfer });
   await expect(page.getByRole('tab', { name: 'API 服务' })).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('.tab-drop-hint')).toBeHidden();
   expect(await commands(page, 'move_profile')).toHaveLength(0);
+});
+
+test('standalone group rename and delete preserve members and folded state', async ({ page }) => {
+  await fixture(page);
+  const openHosts = page.getByRole('button', { name: '主机侧栏' });
+  await openHosts.click();
+  const hosts = sidebar(page);
+  const production = hosts.getByRole('button', { name: /^生产环境\s+2$/ });
+  await production.click();
+  await production.click({ button: 'right' });
+  await hosts.getByRole('menuitem', { name: '重命名分组' }).click();
+  const name = hosts.getByRole('textbox', { name: '组名' });
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue('生产环境');
+  await name.fill('开发与测试');
+  await name.press('Enter');
+  await expect(hosts.getByRole('alert')).toContainText('分组名称已存在');
+  await page.evaluate(() => { (window as any).terminalFixture.failGroupEdit = true; });
+  await name.fill('正式环境');
+  await name.press('Enter');
+  await expect(hosts.getByRole('alert')).toContainText('保存分组失败');
+  await expect(production).toHaveAttribute('aria-expanded', 'false');
+  await page.evaluate(() => { (window as any).terminalFixture.failGroupEdit = false; });
+  await name.evaluate(input => {
+    const form = (input as HTMLInputElement).form!;
+    form.requestSubmit();
+    form.requestSubmit();
+  });
+  const renamed = hosts.getByRole('button', { name: /^正式环境\s+2$/ });
+  await expect(renamed).toHaveAttribute('aria-expanded', 'false');
+  await expect(production).toHaveCount(0);
+  expect(await commands(page, 'edit_group')).toHaveLength(3);
+  expect(await commands(page, 'save_profile')).toHaveLength(0);
+
+  await renamed.click({ button: 'right' });
+  await hosts.getByRole('menuitem', { name: '删除分组' }).click();
+  await expect(page.getByRole('status').filter({ hasText: '请先将会话移到其他分组或未分组' })).toBeVisible();
+  await expect(renamed).toBeVisible();
+  expect(await commands(page, 'delete_profile')).toHaveLength(0);
+  await page.reload();
+  await openHosts.click();
+  await expect(hosts.locator('.group-title')).toHaveText(['正式环境', '开发与测试']);
+  await expect(renamed).toHaveAttribute('aria-expanded', 'false');
+  await renamed.click();
+  const renamedGroup = hosts.locator('.session-group').filter({ has: page.getByRole('button', { name: /^正式环境\s+2$/ }) });
+  await expect(renamedGroup.getByRole('button', { name: /生产网关 ops/ })).toBeVisible();
+  await expect(renamedGroup.getByRole('button', { name: /API 服务 deploy/ })).toBeVisible();
+  await renamedGroup.getByRole('button', { name: /生产网关 ops/ }).click({ button: 'right' });
+  await renamedGroup.getByRole('button', { name: '编辑', exact: true }).click();
+  const edit = page.getByRole('dialog', { name: '编辑会话' });
+  await expect(edit.getByRole('combobox', { name: '分组' })).toHaveValue('正式环境');
+  await expect(edit.getByLabel('已保存凭据')).toHaveValue('keep');
+  await edit.getByRole('combobox', { name: '分组' }).fill('');
+  await edit.getByRole('button', { name: '保存会话' }).click();
+  await expect(hosts.getByRole('button', { name: /^未分组\s+1$/ })).toBeVisible();
+
+  await hosts.getByRole('button', { name: /API 服务 deploy/ }).click({ button: 'right' });
+  await hosts.getByRole('button', { name: '删除', exact: true }).click();
+  await page.getByRole('dialog', { name: '删除会话' }).getByRole('button', { name: '删除会话' }).click();
+  const emptied = hosts.getByRole('button', { name: /^正式环境\s+0$/ });
+  await expect(emptied).toBeVisible();
+  await page.reload();
+  await openHosts.click();
+  await expect(emptied).toBeVisible();
+  await emptied.click({ button: 'right' });
+  await hosts.getByRole('menuitem', { name: '删除分组' }).click();
+  await expect(emptied).toHaveCount(0);
+  expect(await commands(page, 'delete_profile')).toHaveLength(0);
+  await page.reload();
+  await openHosts.click();
+  await expect(emptied).toHaveCount(0);
+  await expect(hosts.getByRole('button', { name: /生产网关 ops/ })).toBeVisible();
 });

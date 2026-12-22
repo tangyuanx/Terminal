@@ -1,8 +1,9 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { Bootstrap, Profile, Rule, SecretEdit, Settings, Size, SshEvent, Target, UpdateSnapshot } from './types';
+import type { Bootstrap, GroupEdit, Profile, ProfileCatalog, Rule, SecretEdit, Settings, Size, SshEvent, Target, UpdateSnapshot } from './types';
 
 export type HighlightSpan = { text: string; color: string | null };
-export type FileRequest = { kind: 'list' | 'mkdir' | 'preview' | 'download'; path: string }
+export type FileRequest = { kind: 'list' | 'mkdir' | 'preview'; path: string }
+  | { kind: 'download'; path: string; directory: string | null }
   | { kind: 'delete'; path: string; directory: boolean }
   | { kind: 'save'; path: string; text: string; original: string }
   | { kind: 'upload'; path: string; file: File };
@@ -15,10 +16,12 @@ export type TransferProgress = { transferred: number; total: number };
 export interface Bridge {
   initialize(): Promise<Bootstrap>;
   windowAction(action: "drag" | "minimize" | "maximize" | "close"): Promise<void>;
+  windowAlwaysOnTop(enabled?: boolean): Promise<boolean>;
   ready(hiddenSmoke?: boolean): Promise<void>;
-  saveProfile(profile: Profile, secret: SecretEdit, source?: string): Promise<Profile[]>;
-  deleteProfile(id: string): Promise<Profile[]>;
+  saveProfile(profile: Profile, secret: SecretEdit, source?: string): Promise<ProfileCatalog>;
+  deleteProfile(id: string): Promise<ProfileCatalog>;
   moveProfile(id: string, from: string, to: string): Promise<boolean>;
+  editGroup(edit: GroupEdit): Promise<ProfileCatalog>;
   validateRules(rules: Rule[], lines: string[], enabled: boolean): Promise<HighlightSpan[][]>;
   saveSettings(settings: Settings): Promise<void>;
   connect(id: string, target: Target, size: Size, highlight: boolean, callback: (event: SshEvent) => void): Promise<void>;
@@ -30,6 +33,7 @@ export interface Bridge {
   discardPasswordUpdates(id: string): Promise<void>;
   answer(id: string, fingerprint: string, accept: boolean): Promise<void>;
   files(id: string, request: FileRequest, progress?: (event: TransferProgress) => void): Promise<FileResponse>;
+  chooseDownloadDirectory(): Promise<string | null>;
   archivePreview(id: string): Promise<ArchivePreview | null>;
   archiveExport(id: string, title: string): Promise<string>;
   archiveForget(id: string): Promise<void>;
@@ -49,6 +53,7 @@ export interface Bridge {
 export const bridge: Bridge = {
   initialize: () => invoke('initialize'),
   windowAction: action => invoke("window_action", { action }),
+  windowAlwaysOnTop: enabled => invoke('window_always_on_top', { enabled: enabled ?? null }),
   ready: async hiddenSmoke => {
     if (hiddenSmoke) {
       const { verifyHiddenTerminal } = await import('./TerminalPane');
@@ -64,6 +69,7 @@ export const bridge: Bridge = {
   saveProfile: (profile, secret, source) => invoke('save_profile', { profile, secret, source: source ?? null }),
   deleteProfile: id => invoke('delete_profile', { id }),
   moveProfile: (id, from, to) => invoke('move_profile', { id, from, to }),
+  editGroup: edit => invoke('edit_group', { edit }),
   validateRules: (rules, lines, enabled) => invoke('validate_rules', { rules, lines, enabled }),
   saveSettings: settings => invoke('save_settings', { settings }),
   connect: (id, target, size, highlight, callback) => {
@@ -102,7 +108,7 @@ export const bridge: Bridge = {
       return { kind: 'done' };
     }
     if (request.kind === 'download') {
-      const path = await invoke<string>('sftp_download', { id, path: request.path, progress: channel() });
+      const path = await invoke<string>('sftp_download', { id, path: request.path, directory: request.directory, progress: channel() });
       return { kind: 'download', path };
     }
     return invoke('sftp_request', { id, request });
@@ -113,6 +119,7 @@ export const bridge: Bridge = {
   close: id => invoke('ssh_close', { id }),
   updateSnapshot: () => invoke('update_snapshot'),
   checkUpdate: manual => invoke('update_check', { manual }),
+  chooseDownloadDirectory: () => invoke('sftp_choose_download_directory'),
   downloadUpdate: () => invoke('update_download'),
   cancelUpdate: () => invoke('update_cancel'),
   installUpdate: () => invoke('update_install'),

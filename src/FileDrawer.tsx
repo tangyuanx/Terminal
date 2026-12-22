@@ -21,10 +21,12 @@ export function saveDownload(name: string, payload: BlobPart, type: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-export function FileDrawer({ pane, header, pinned, open, dropped, location, transferActive }: {
+export function FileDrawer({ pane, header, pinned, open, dropped, location, transferActive,
+  downloadDirectory, choosingDirectory, chooseDirectory, resetDirectory }: {
   pane: Pane; header: (actions?: ReactNode) => ReactNode; pinned: boolean; open: boolean;
   location?: { id: string; path: string };
   dropped?: { id: string; files: File[] }; transferActive: (pane: Pane, active: boolean) => void;
+  downloadDirectory: string | null; choosingDirectory: boolean; chooseDirectory?: () => void; resetDirectory: () => void;
 }) {
   const state = useSyncExternalStore(pane.subscribe, pane.snapshot);
   const session = pane.fileSession();
@@ -136,10 +138,9 @@ export function FileDrawer({ pane, header, pinned, open, dropped, location, tran
   useEffect(() => {
     if (dropped) uploadFiles(dropped.files);
   }, [dropped?.id]);
-  const download = (entry: FileEntry) => {
-    const file = join(loaded.current.path, entry.name);
-    begin(entry.name, 'down', entry.size, async progress => {
-      const data = await pane.files({ kind: 'download', path: file }, progress);
+  const download = (file: string, name: string, size: number) => {
+    begin(name, 'down', size, async progress => {
+      const data = await pane.files({ kind: 'download', path: file, directory: downloadDirectory }, progress);
       if (data.kind === 'download') setSavedFile(data.path);
     });
   };
@@ -179,6 +180,14 @@ export function FileDrawer({ pane, header, pinned, open, dropped, location, tran
         <IconButton icon="refresh" label="刷新目录" onClick={() => setRevision(value => value + 1)}/>
       </div>}
       <div className="sftp-bar"><input aria-label="过滤当前目录" placeholder="过滤当前目录…" value={query} onChange={event => setQuery(event.target.value)}/></div>
+      {chooseDirectory && <div className="sftp-download-directory">
+        <button type="button" className="btn sm" aria-label="选择本地下载目录"
+          title="选择本地下载目录" onClick={chooseDirectory} disabled={choosingDirectory}>
+          <Icon name="folder" size={13}/>下载到
+        </button>
+        <span aria-live="polite" title={downloadDirectory ?? '系统下载目录'}>{downloadDirectory ?? '系统下载目录'}</span>
+        {downloadDirectory && <IconButton icon="close" label="使用默认下载目录" onClick={resetDirectory} disabled={choosingDirectory}/>}
+      </div>}
       {newDir !== null && <form className="sb-form" onSubmit={event => {
         event.preventDefault();
         if (!newDir || ['.', '..'].includes(newDir) || newDir.includes('/')) { setError('文件夹名称无效'); return; }
@@ -195,12 +204,12 @@ export function FileDrawer({ pane, header, pinned, open, dropped, location, tran
         {fileRows.map(entry => {
           const file = join(loaded.current.path, entry.name);
           return <div className="sftp-row" key={entry.name}>
-            <button className="sftp-open" onClick={() => entry.directory ? change(file) : textFile.test(entry.name) ? void view(entry) : download(entry)}>
+            <button className="sftp-open" onClick={() => entry.directory ? change(file) : textFile.test(entry.name) ? void view(entry) : download(file, entry.name, entry.size)}>
               <span className={`sftp-ico ${entry.directory ? 'dir' : ''}`}><Icon name={entry.directory ? 'folder' : 'file'} size={14}/></span>
               <span className="sftp-name">{entry.name}</span><span className="sftp-meta">{entry.directory ? '目录' : sizeLabel(entry.size)}</span>
             </button>
             <span className="sftp-acts">
-              {!entry.directory && <IconButton icon="update" label={`下载 ${entry.name}`} onClick={() => download(entry)}/>}
+              {!entry.directory && <IconButton icon="update" label={`下载 ${entry.name}`} onClick={() => download(file, entry.name, entry.size)}/>}
               <IconButton icon="terminal" label={`插入路径 ${entry.name}`} onClick={() => {
                 pane.write("'" + file.replaceAll("'", "'\\''") + "'");
                 pane.focus();
@@ -232,10 +241,9 @@ export function FileDrawer({ pane, header, pinned, open, dropped, location, tran
         <button className="btn sm primary" disabled={busy || preview.text === preview.original} onClick={() => {
           if (preview.session === session) void alter({ kind: 'save', path: preview.path, text: preview.text, original: preview.original });
         }}>保存修改</button>
-        <button className="btn sm" onClick={() => begin(preview.name, 'down', 0, async progress => {
-          const data = await pane.files({ kind: 'download', path: preview.path }, progress);
-          if (data.kind === 'download') setSavedFile(data.path);
-        })}><Icon name="update" size={13}/>下载</button>
+        <button className="btn sm" onClick={() => {
+          if (preview.session === session) download(preview.path, preview.name, 0);
+        }}><Icon name="update" size={13}/>下载</button>
         <IconButton icon="close" label="关闭文件预览" onClick={() => setPreview(null)}/>
       </div></div>
       <textarea className="file-ed" spellCheck={false} aria-label={preview.name} value={preview.text} onChange={event => setPreview({ ...preview, text: event.target.value })}
