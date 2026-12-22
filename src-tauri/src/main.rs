@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ansi;
+mod delivery_input;
 mod download;
 mod local;
 mod logging;
@@ -8,6 +9,8 @@ mod model;
 mod sftp;
 mod ssh;
 mod store;
+#[cfg(windows)]
+mod tools_pipe;
 mod updater;
 
 use model::{Connection, Profile, ProfileSummary, Settings};
@@ -30,6 +33,8 @@ type Result<T> = std::result::Result<T, String>;
 struct AppState {
     store: Arc<Store>,
     ssh: Arc<Sessions>,
+    #[cfg(windows)]
+    delivery: Arc<tools_pipe::Hub>,
     updates: Updates,
     uploads: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<Upload>>>>,
     quit: AtomicBool,
@@ -533,15 +538,68 @@ fn desktop_ready(
     Ok(())
 }
 
-fn smoke_directory() -> std::io::Result<Option<PathBuf>> {
-    let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--headless-smoke")) {
-        return Ok(None);
+#[tauri::command]
+fn tools_delivery_capture(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    ticket: String,
+    instance: String,
+    label: String,
+) -> bool {
+    #[cfg(windows)]
+    return state.delivery.capture(&window, &ticket, &instance, &label);
+    #[cfg(not(windows))]
+    {
+        let _ = (window, state, ticket, instance, label);
+        false
     }
+}
+
+#[tauri::command]
+fn tools_delivery_answer(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    ticket: String,
+    approved: bool,
+) {
+    #[cfg(windows)]
+    if window.label() == "main" {
+        state.delivery.answer(&ticket, approved);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, state, ticket, approved);
+}
+
+#[tauri::command]
+fn tools_delivery_revoke(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    instance: String,
+) -> bool {
+    #[cfg(windows)]
+    return window.label() == "main" && state.delivery.revoke_instance(&instance);
+    #[cfg(not(windows))]
+    {
+        let _ = (window, state, instance);
+        false
+    }
+}
+
+fn isolated_directory() -> std::io::Result<(Option<PathBuf>, bool)> {
+    let mut arguments = std::env::args_os().skip(1);
+    let smoke = match arguments
+        .next()
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        Some("--headless-smoke") => true,
+        Some("--isolated-workspace") => false,
+        _ => return Ok((None, false)),
+    };
     let directory = arguments
         .next()
         .map(PathBuf::from)
-        .ok_or_else(|| std::io::Error::other("missing isolated smoke data path"))?;
+        .ok_or_else(|| std::io::Error::other("missing isolated workspace data path"))?;
     if !directory.is_absolute()
         || directory.exists()
         || directory.parent().is_none_or(|parent| !parent.is_dir())
@@ -550,13 +608,13 @@ fn smoke_directory() -> std::io::Result<Option<PathBuf>> {
             "smoke data path must be a new absolute directory",
         ));
     }
-    Ok(Some(directory))
+    std::fs::create_dir(&directory)?;
+    Ok((Some(directory), smoke))
 }
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let smoke_directory = smoke_directory()?;
-    // A webview must not be created until the test-specific data directory is set.
-    let smoke = smoke_directory.is_some();
+    let (isolated_directory, smoke) = isolated_directory()?;
+    let isolated = isolated_directory.is_some();
     let context = tauri::generate_context!();
     let mut config = context.config().app.windows[0].clone();
     let runtime_default = context.config().app.windows[0].create;
@@ -569,18 +627,24 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let builder = builder.activate_ignoring_other_apps(!smoke);
     let app = builder
         .setup(move |app| {
-            let root = smoke_directory
+            let root = isolated_directory
                 .clone()
                 .map_or_else(|| app.path().app_data_dir(), Ok)?;
             let store = Arc::new(Store::open(root.clone(), Box::new(PlatformProtector))?);
-            let ssh = Arc::new(Sessions::new(store.settings()));
+            let ssh = Arc::new(
+                Sessions::new(store.settings()).with_local_root(isolated.then(|| root.clone())),
+            );
+            #[cfg(windows)]
+            let delivery = tools_pipe::Hub::new(ssh.clone())?;
             let mut release = ReleaseConfig::load();
-            if smoke {
+            if isolated {
                 release.public_key.clear();
             }
             app.manage(AppState {
                 store,
                 ssh,
+                #[cfg(windows)]
+                delivery: delivery.clone(),
                 updates: Updates::new(release, &root),
                 uploads: Default::default(),
                 quit: AtomicBool::new(false),
@@ -588,8 +652,13 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             });
             config.visible = false;
             config.focus = !smoke;
-            if smoke {
+            if isolated {
                 config.data_directory = Some(root.join("webview"));
+            }
+            if isolated && !smoke {
+                config.title = "Terminal · 隔离工作区".into();
+            }
+            if smoke {
                 config.incognito = true;
                 config.skip_taskbar = true;
                 config.background_throttling =
@@ -598,6 +667,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             let window = tauri::WebviewWindowBuilder::from_config(app, &config)?.build()?;
             if !smoke {
                 window.show()?;
+                #[cfg(windows)]
+                delivery.start(window);
             }
             Ok(())
         })
@@ -606,6 +677,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 let state = window.state::<AppState>();
                 api.prevent_close();
                 if !state.quit.swap(true, Ordering::AcqRel) {
+                    #[cfg(windows)]
+                    state.delivery.stop();
                     let ssh = state.ssh.clone();
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
@@ -650,6 +723,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             clipboard_read,
             clipboard_write,
             desktop_ready,
+            tools_delivery_capture,
+            tools_delivery_answer,
+            tools_delivery_revoke,
             smoke_binary,
             open_terminal_url,
             window_action

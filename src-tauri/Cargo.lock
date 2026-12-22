@@ -4698,7 +4698,7 @@ dependencies = [
 
 [[package]]
 name = "terminal"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "arboard",
  "atomic-write-file",
@@ -4708,6 +4708,7 @@ dependencies = [
  "portable-pty",
  "rand",
  "regex",
+ "ring",
  "russh",
  "russh-sftp",
  "serde",

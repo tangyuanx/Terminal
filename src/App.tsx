@@ -9,6 +9,7 @@ import type { Layout, Tab } from './panes';
 import type { Bootstrap, Profile, Target } from './types';
 import { FileDrawer, saveDownload } from './FileDrawer';
 import { Updates } from './Updates';
+import { DeliveryAuthorization, revokeToolsDelivery } from './DeliveryAuthorization';
 import { useTerminalSettings } from './terminalSettings';
 
 const TerminalPane = lazy(() => import('./TerminalPane').then(module => ({ default: module.TerminalPane })));
@@ -565,6 +566,14 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     ...snippets.map(item => ({ icon: 'terminal', title: item.name, detail: item.text, run: () => activePane.write(item.text) })),
     ...layouts.map(layout => ({ icon: layout.icon, title: layout.label, run: () => setLayout(layout.id) })),
     { icon: 'rows', title: '新建空白标签页', run: () => newTab() },
+    ...(isWindows && activeState.status === 'connected' ? [{
+      icon: 'close', title: '撤销此窗格的后台投递授权', run: () => {
+        const instance = activePane.deliveryInstance();
+        if (instance) void revokeToolsDelivery(instance)
+          .then(revoked => setMessage(revoked ? '已撤销此窗格的后台投递授权' : '此窗格没有后台投递授权'))
+          .catch(reason => setMessage(String(reason)));
+      },
+    }] : []),
     ...settingsSections,
   ];
   const bindings = useRef<(event: KeyboardEvent) => void>(() => undefined);
@@ -915,6 +924,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
         void bridge.deleteProfile(modal.profile.id).then(next => { setProfiles(next); setModal(null); }).catch(error => setFormError(String(error)));
       }}>删除会话</button></div>
     </div></Dialog>}
+    {!initial.hiddenSmoke && navigator.userAgent.includes('Windows') && <DeliveryAuthorization tabs={tabs}/>}
     {message && <div className="toast show" role="status">{message}</div>}
   </div>;
 }

@@ -1,5 +1,6 @@
 use crate::{
     ansi::{self, Highlighter, Utf8Chunks},
+    delivery_input::Input,
     logging,
     model::{AuthKind, Connection, Settings},
     store::{SavedPassword, Store},
@@ -81,7 +82,9 @@ pub enum Event {
 }
 
 struct Session {
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::Sender<Input>,
+    #[cfg(windows)]
+    connected: Arc<std::sync::atomic::AtomicBool>,
     size: watch::Sender<Size>,
     highlight: watch::Sender<bool>,
     decision: Arc<Mutex<Option<Decision>>>,
@@ -208,6 +211,7 @@ pub struct Sessions {
     archives: Mutex<HashMap<String, logging::Archive>>,
     settings: watch::Sender<Settings>,
     stopping: CancellationToken,
+    local_root: Option<std::path::PathBuf>,
     #[cfg(windows)]
     installing: std::sync::atomic::AtomicBool,
 }
@@ -219,9 +223,15 @@ impl Sessions {
             archives: Mutex::default(),
             settings: watch::channel(settings).0,
             stopping: CancellationToken::new(),
+            local_root: None,
             #[cfg(windows)]
             installing: false.into(),
         }
+    }
+
+    pub(crate) fn with_local_root(mut self, root: Option<std::path::PathBuf>) -> Self {
+        self.local_root = root;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -293,10 +303,14 @@ impl Sessions {
         let passwords = Arc::new(PasswordUpdates(Mutex::new(
             matches!(&kind, SessionKind::Ssh(_, _, true)).then(Vec::new),
         )));
+        #[cfg(windows)]
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         entries.insert(
             id.clone(),
             Session {
                 input,
+                #[cfg(windows)]
+                connected: connected.clone(),
                 size,
                 highlight,
                 decision: decision.clone(),
@@ -315,11 +329,19 @@ impl Sessions {
             .insert(id.clone(), archive.clone());
         let sessions = self.clone();
         let settings = self.settings.subscribe();
+        #[cfg(windows)]
+        let sink: Sink = Arc::new(move |event| {
+            if matches!(&event, Event::Connected) {
+                connected.store(true, std::sync::atomic::Ordering::Release);
+            }
+            sink(event)
+        });
         tauri::async_runtime::spawn(async move {
             let result = match kind {
                 SessionKind::Local(shell) => {
                     crate::local::interact(
                         shell,
+                        sessions.local_root.as_deref(),
                         input_rx,
                         size_rx,
                         highlight_rx,
@@ -357,6 +379,7 @@ impl Sessions {
                 Ok(message) => (message, false),
                 Err(message) => (message, true),
             };
+            cancelled.cancel();
             sessions.entries.lock().unwrap().remove(&id);
             let _ = sink(Event::Closed { message, error });
             finished.cancel();
@@ -426,12 +449,30 @@ impl Sessions {
             .get(id)
             .map(|entry| entry.input.clone())
             .ok_or("SSH 连接已关闭")?;
-        sender.try_send(bytes).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => {
-                "SSH 写入队列已满，请缩小粘贴内容或稍后重试".into()
-            }
-            mpsc::error::TrySendError::Closed(_) => "SSH 连接已关闭".into(),
-        })
+        sender
+            .try_send(Input::Keyboard(bytes))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    "SSH 写入队列已满，请缩小粘贴内容或稍后重试".into()
+                }
+                mpsc::error::TrySendError::Closed(_) => "SSH 连接已关闭".into(),
+            })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn delivery_target(
+        &self,
+        id: &str,
+    ) -> Option<(mpsc::Sender<Input>, CancellationToken)> {
+        let entries = self.entries.lock().unwrap();
+        let session = entries.get(id)?;
+        if session.input.is_closed()
+            || session.cancelled.is_cancelled()
+            || !session.connected.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        Some((session.input.clone(), session.cancelled.clone()))
     }
 
     pub fn resize(&self, id: &str, size: Size) -> Result<()> {
@@ -662,7 +703,7 @@ async fn run_ssh(
     passwords: &Arc<PasswordUpdates>,
     files: Arc<FileChannel>,
     file_slots: Arc<Semaphore>,
-    input: mpsc::Receiver<Vec<u8>>,
+    input: mpsc::Receiver<Input>,
     size: watch::Receiver<Size>,
     highlight: watch::Receiver<bool>,
     settings: watch::Receiver<Settings>,
@@ -1027,7 +1068,7 @@ pub(crate) fn emit_bytes(sink: &Sink, bytes: Vec<u8>) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn interact(
     channel: SshChannel,
-    mut input: mpsc::Receiver<Vec<u8>>,
+    mut input: mpsc::Receiver<Input>,
     mut size: watch::Receiver<Size>,
     mut highlight: watch::Receiver<bool>,
     mut settings: watch::Receiver<Settings>,
@@ -1039,6 +1080,8 @@ async fn interact(
     passwords: &Arc<PasswordUpdates>,
 ) -> Result<String> {
     let (mut reader, writer) = channel.split();
+    #[cfg(windows)]
+    let writer = Arc::new(writer);
     let write_cancelled = cancelled.child_token();
     let stop_writer = write_cancelled.clone();
     let mut writer_task = tokio::spawn(async move {
@@ -1046,12 +1089,41 @@ async fn interact(
             loop {
                 tokio::select! {
                     _ = write_cancelled.cancelled() => break,
-                    Some(bytes) = input.recv() => {
-                        tokio::select! {
-                            _ = write_cancelled.cancelled() => break,
-                            result = writer.data_bytes(bytes) => result?,
+                    item = input.recv() => match item {
+                        Some(Input::Keyboard(bytes)) => {
+                            tokio::select! {
+                                _ = write_cancelled.cancelled() => break,
+                                result = writer.data_bytes(bytes) => result?,
+                            }
                         }
-                    }
+                        #[cfg(windows)]
+                        Some(Input::Line(line)) => {
+                            use crate::delivery_input::WriteFailure;
+                            let stop = line.stop();
+                            let healthy = line.run(&write_cancelled, |bytes: &[u8]| {
+                                let bytes = bytes.to_vec();
+                                let count = bytes.len();
+                                let writer = writer.clone();
+                                let stop = stop.clone();
+                                let session = write_cancelled.clone();
+                                async move {
+                                    // Dropping an active data_bytes cannot prove zero acceptance.
+                                    tokio::select! {
+                                        biased;
+                                        _ = stop.cancelled() => Err(WriteFailure::Unknown),
+                                        _ = session.cancelled() => Err(WriteFailure::Unknown),
+                                        result = writer.data_bytes(bytes) => {
+                                            result.map(|()| count).map_err(|_| WriteFailure::Unknown)
+                                        }
+                                    }
+                                }
+                            }).await;
+                            if !healthy && !stop.is_cancelled() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
                     Ok(()) = size.changed() => {
                         let size = *size.borrow_and_update();
                         writer.window_change(size.cols, size.rows, 0, 0).await?;
@@ -1898,6 +1970,35 @@ mod tests {
             .input("private", "中🙂".as_bytes().to_vec())
             .unwrap();
         assert!(output_until(&mut private, "中🙂").await.contains("中🙂"));
+        #[cfg(windows)]
+        {
+            use crate::delivery_input::{Line, Outcome, Progress, now_ms};
+
+            let (writer, _) = sessions.delivery_target("private").unwrap();
+            let text = "fixture-ssh-delivery 中🙂";
+            let progress = Progress::new();
+            writer
+                .send(Input::Line(Line {
+                    text: text.into(),
+                    cr: true,
+                    interval_ms: 0,
+                    expires_at: now_ms() + 8_000,
+                    progress: progress.clone(),
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(5), progress.settled())
+                    .await
+                    .unwrap(),
+                Outcome::Written {
+                    body_bytes: text.len(),
+                    cr: true
+                }
+            );
+            let echoed = output_until(&mut private, text).await;
+            assert_eq!(echoed.matches(text).count(), 1);
+        }
         sessions.close("private");
         assert_eq!(next(&mut server_events).await, ServerEvent::Close);
         let private_closed = next(&mut private).await;

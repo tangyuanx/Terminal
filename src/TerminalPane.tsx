@@ -469,7 +469,7 @@ export function TerminalPane(props: PaneProps) {
     setSearchOpen(!searchOpen);
   };
 
-  return <section className={`pane terminal-pane ${index === 0 ? 'tri-first' : ''} ${active ? 'active' : ''}`} hidden={!visible} aria-label={`窗格 ${index + 1}`}
+  return <section className={`pane terminal-pane ${index === 0 ? 'tri-first' : ''} ${active ? 'active' : ''}`} hidden={!visible} data-pane-id={pane.id} aria-label={`窗格 ${index + 1}`}
     onPointerDown={props.select} onFocusCapture={props.select} onDragOver={props.dragOver} onDragLeave={props.dragLeave} onDrop={props.onDrop}>
     {props.multi && <header className="ph" draggable onDragStart={props.dragStart}>
       <span className={`ph-dot ${state.status === 'connected' ? '' : 'off'}`}/>

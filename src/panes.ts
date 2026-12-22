@@ -171,6 +171,10 @@ export class Pane {
     return this.bridge.files(id, request, progress);
   }
 
+  deliveryInstance() {
+    return this.state.status === 'connected' ? this.attempt : undefined;
+  }
+
   fileSession() {
     return this.state.status === 'connected' && !this.state.target?.local ? this.attempt : undefined;
   }

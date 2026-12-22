@@ -1,5 +1,6 @@
 use crate::{
     ansi::{Highlighter, Utf8Chunks},
+    delivery_input::Input,
     logging,
     model::{AuthKind, Connection, Settings},
     ssh::{Event, Sink, Size, current_rules, emit_bytes},
@@ -9,7 +10,7 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::Deserialize;
 use std::{
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::{
@@ -69,7 +70,8 @@ fn shell_command(shell: Shell) -> Result<CommandBuilder> {
 #[allow(clippy::too_many_arguments)]
 pub async fn interact(
     shell: Shell,
-    input: mpsc::Receiver<Vec<u8>>,
+    isolated: Option<&Path>,
+    input: mpsc::Receiver<Input>,
     size: watch::Receiver<Size>,
     highlight: watch::Receiver<bool>,
     settings: watch::Receiver<Settings>,
@@ -96,15 +98,19 @@ pub async fn interact(
         .logs
         .enabled
         .then(|| logging::spawn(store.log_dir(&config), &source, config.logs, archive));
+    let mut command = shell_command(shell)?;
+    if let Some(root) = isolated {
+        if matches!(shell, Shell::Wsl) {
+            return Err("隔离工作区不使用现有 WSL 发行版".into());
+        }
+        command.cwd(root);
+        command.env("USERPROFILE", root);
+        command.env("HOME", root);
+        #[cfg(windows)]
+        command.arg("-NoProfile");
+    }
     run(
-        shell_command(shell)?,
-        input,
-        size,
-        highlight,
-        settings,
-        log,
-        sink,
-        cancelled,
+        command, input, size, highlight, settings, log, sink, cancelled,
     )
     .await
 }
@@ -117,7 +123,7 @@ type Recording = (
 #[allow(clippy::too_many_arguments)]
 async fn run(
     mut command: CommandBuilder,
-    mut input: mpsc::Receiver<Vec<u8>>,
+    mut input: mpsc::Receiver<Input>,
     mut size: watch::Receiver<Size>,
     mut highlight: watch::Receiver<bool>,
     mut settings: watch::Receiver<Settings>,
@@ -163,11 +169,28 @@ async fn run(
             }
         }
     });
-    let (send_input, mut write_queue) = mpsc::channel::<Vec<u8>>(16);
+    let (send_input, mut write_queue) = mpsc::channel::<Input>(16);
+    let write_cancelled = cancelled.child_token();
+    #[cfg(windows)]
+    let runtime = tokio::runtime::Handle::current();
+    let stop_writer = write_cancelled.clone();
     let write_task = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        while let Some(bytes) = write_queue.blocking_recv() {
-            writer.write_all(&bytes)?;
-            writer.flush()?;
+        while let Some(item) = write_queue.blocking_recv() {
+            if write_cancelled.is_cancelled() {
+                break;
+            }
+            match item {
+                Input::Keyboard(bytes) => {
+                    writer.write_all(&bytes)?;
+                    writer.flush()?;
+                }
+                #[cfg(windows)]
+                Input::Line(line) => {
+                    if !runtime.block_on(line.local(&write_cancelled, writer.as_mut())) {
+                        return Err(std::io::Error::other("PTY writer stopped"));
+                    }
+                }
+            }
         }
         Ok(())
     });
@@ -178,10 +201,29 @@ async fn run(
     let result = async {
         sink(Event::Connected)?;
         let mut waiting = None;
+        let mut exit_check = tokio::time::interval(Duration::from_millis(100));
+        let mut exited = None;
         loop {
             tokio::select! {
                 biased;
                 _ = cancelled.cancelled() => return Ok("本地终端已关闭".into()),
+                _ = exit_check.tick(), if exited.is_none() => {
+                    if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                        stop_writer.cancel();
+                        // ConPTY can keep its output pipe open after the shell exits.
+                        // Drain its final output briefly, with input already disabled.
+                        exited = Some((status.exit_code(), Instant::now() + Duration::from_millis(100)));
+                    }
+                },
+                code = async {
+                    match exited {
+                        Some((code, until)) => { sleep_until(until).await; code }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    sink(Event::Exit { code })?;
+                    return Ok(format!("本地终端已退出（{code}）"));
+                },
                 Ok(()) = size.changed() => master.lock().unwrap().resize(pty_size(*size.borrow_and_update())).map_err(|error| error.to_string())?,
                 _ = async { match deadline { Some(at) => sleep_until(at).await, None => std::future::pending().await } } => {
                     deadline = None;
@@ -212,6 +254,10 @@ async fn run(
                         }
                     },
                     None => {
+                        if let Some((code, _)) = exited {
+                            sink(Event::Exit { code })?;
+                            return Ok(format!("本地终端已退出（{code}）"));
+                        }
                         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
                             sink(Event::Exit { code: status.exit_code() })?;
                             return Ok(format!("本地终端已退出（{}）", status.exit_code()));
@@ -230,6 +276,8 @@ async fn run(
             }
         }
     }.await;
+    stop_writer.cancel();
+    cancelled.cancel();
     let _ = emit_bytes(sink, highlighter.push(&utf8.finish()));
     let _ = emit_bytes(sink, highlighter.finish());
     if let Some((sender, mut task)) = log {
@@ -265,7 +313,7 @@ mod windows_tests {
     use super::*;
     use std::sync::Arc;
 
-    async fn conpty_roundtrip(mut command: CommandBuilder, input_line: &str, marker: &str) {
+    async fn conpty_roundtrip(mut command: CommandBuilder, input_line: Input, marker: &str) {
         let root = tempfile::tempdir().unwrap();
         command.cwd(root.path());
         command.env("USERPROFILE", root.path());
@@ -295,7 +343,7 @@ mod windows_tests {
         let capture = timeout(Duration::from_secs(25), async {
             assert!(matches!(output.recv().await, Some(Event::Connected)));
             let mut answered = 0;
-            let mut sent = false;
+            let mut pending = Some(input_line);
             while let Some(event) = output.recv().await {
                 if let Event::Output { bytes: chunk } = event {
                     bytes.extend(chunk);
@@ -304,19 +352,23 @@ mod windows_tests {
                     // xterm answers this request in the application.
                     let queries = text.matches("\x1b[6n").count();
                     for _ in answered..queries {
-                        input.send(b"\x1b[1;1R".to_vec()).await.unwrap();
+                        input
+                            .send(Input::Keyboard(b"\x1b[1;1R".to_vec()))
+                            .await
+                            .unwrap();
                     }
                     answered = queries;
-                    if !sent && text.contains("terminal-pty-ready") {
+                    if text.contains("terminal-pty-ready")
+                        && let Some(input_line) = pending.take()
+                    {
                         size.send(Size {
                             cols: 103,
                             rows: 36,
                         })
                         .unwrap();
-                        input.send(input_line.as_bytes().to_vec()).await.unwrap();
-                        sent = true;
+                        input.send(input_line).await.unwrap();
                     }
-                    if sent && text.contains(marker) {
+                    if pending.is_none() && text.contains(marker) {
                         break;
                     }
                 }
@@ -344,7 +396,41 @@ mod windows_tests {
             "-Command",
             "$value = Read-Host 'terminal-pty-ready'; Write-Output ('pty-{0}-{1}x{2}' -f $value,[Console]::WindowWidth,[Console]::WindowHeight); $null = Read-Host",
         ]);
-        conpty_roundtrip(command, "roundtrip\r", "pty-roundtrip-103x36").await;
+        conpty_roundtrip(
+            command,
+            Input::Keyboard(b"roundtrip\r".to_vec()),
+            "pty-roundtrip-103x36",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn native_conpty_delivery_line_reaches_powershell_and_reports_bytes() {
+        use crate::delivery_input::{Line, Outcome, Progress, now_ms};
+
+        let mut command = shell_command(Shell::Powershell).unwrap();
+        command.args([
+            "-NoProfile",
+            "-Command",
+            "$value = Read-Host 'terminal-pty-ready'; Write-Output ('pty-delivery:' + $value); $null = Read-Host",
+        ]);
+        let progress = Progress::new();
+        let text = "fixture-line";
+        let line = Line {
+            text: text.into(),
+            cr: true,
+            interval_ms: 0,
+            expires_at: now_ms() + 24_000,
+            progress: progress.clone(),
+        };
+        conpty_roundtrip(command, Input::Line(line), "pty-delivery:fixture-line").await;
+        assert_eq!(
+            progress.settled().await,
+            Outcome::Written {
+                body_bytes: text.len(),
+                cr: true
+            }
+        );
     }
 
     #[tokio::test]
@@ -359,7 +445,7 @@ mod windows_tests {
         ]);
         conpty_roundtrip(
             command,
-            "printf '%s%s\\n' wsl- pty-roundtrip\r",
+            Input::Keyboard(b"printf '%s%s\\n' wsl- pty-roundtrip\r".to_vec()),
             "wsl-pty-roundtrip",
         )
         .await;
@@ -450,11 +536,11 @@ mod tests {
         })
         .unwrap();
         input
-            .send(
+            .send(Input::Keyboard(
                 b"stty size; printf '%s%s\n' pty- roundtrip; exit 7
 "
                 .to_vec(),
-            )
+            ))
             .await
             .unwrap();
         let captured = tokio::time::timeout(Duration::from_secs(6), async {
