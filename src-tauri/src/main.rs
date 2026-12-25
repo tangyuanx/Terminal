@@ -13,7 +13,7 @@ mod store;
 mod tools_pipe;
 mod updater;
 
-use model::{Connection, Profile, Settings};
+use model::{Connection, LocalShell, Profile, Settings};
 use serde::Serialize;
 use ssh::{Credential, Event, Sessions, Size};
 use std::{
@@ -393,7 +393,7 @@ fn archive_forget(state: State<'_, AppState>, id: String) {
 fn local_start(
     state: State<'_, AppState>,
     id: String,
-    shell: local::Shell,
+    shell: LocalShell,
     size: Size,
     events: Channel<Event>,
 ) -> Result<()> {

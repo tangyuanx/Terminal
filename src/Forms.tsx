@@ -3,8 +3,8 @@ import type { FormEvent, ReactNode, RefObject } from 'react';
 import type { Bridge, HighlightSpan } from './bridge';
 import { Icon, IconButton } from './icons';
 import { newId } from './panes';
-import { maxFontSize, minFontSize } from './terminalSettings';
-import type { Connection, Profile, Rule, SecretEdit, Settings, UpdateSnapshot } from './types';
+import { localShellOptions, maxFontSize, minFontSize } from './terminalSettings';
+import type { Connection, LocalShell, Profile, Rule, SecretEdit, Settings, UpdateSnapshot } from './types';
 
 export function Dialog({ title, close, children, wide = false, initialFocus }: {
   title: string; close: () => void; children: ReactNode; wide?: boolean; initialFocus?: RefObject<HTMLElement | null>;
@@ -272,6 +272,7 @@ export function SettingsForm({ settings, bridge, close, saveSettings, theme, cha
       .filter(([key, value]) => original.logs[key as keyof Settings['logs']] !== value));
     void saveSettings(current => ({
       fontSize: draft.fontSize === original.fontSize ? current.fontSize : draft.fontSize,
+      defaultLocalShell: draft.defaultLocalShell === original.defaultLocalShell ? current.defaultLocalShell : draft.defaultLocalShell,
       highlight: draft.highlight === original.highlight ? current.highlight : draft.highlight,
       rules: draft.rules === original.rules ? current.rules : draft.rules,
       logs: { ...current.logs, ...logChanges },
@@ -300,6 +301,12 @@ export function SettingsForm({ settings, bridge, close, saveSettings, theme, cha
         <span className="mono">{draft.fontSize}px</span>
       </SettingsCard>
       <SettingsCard icon="terminal" title="字体" detail="优先使用 Cascadia Mono，缺失时回退到系统等宽字体"><span className="mono">Cascadia Mono</span></SettingsCard>
+      {navigator.userAgent.includes('Windows') && <SettingsCard icon="terminal" title="默认本地 Shell" detail="用于「新建本地终端」">
+        <select aria-label="默认本地 Shell" value={draft.defaultLocalShell}
+          onChange={event => setDraft({ ...draft, defaultLocalShell: event.target.value as LocalShell })}>
+          {localShellOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </SettingsCard>}
       <h2 className="sec-t">窗口</h2>
       <SettingsCard icon="one" title="显示状态栏" detail="连接、延迟、高亮与记录状态">
         <SettingSwitch title="显示状态栏" value={statusVisible} change={changeStatus}/>

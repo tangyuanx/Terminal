@@ -930,7 +930,7 @@ test('switching tabs and panes clears password input and pending confirmation', 
   expect(await commands(page, 'ssh_password_update')).toHaveLength(0);
 });
 
-test('host sidebar renders compact local launchers and themed session cards', async ({ page }) => {
+test('host sidebar renders compact local launchers including Git Bash and themed session cards', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { value: 'Windows' }));
   await fixture(page);
   const openHosts = page.getByRole('button', { name: '主机侧栏' });
@@ -941,14 +941,19 @@ test('host sidebar renders compact local launchers and themed session cards', as
   const launchers = hosts.getByRole('group', { name: '本地终端' });
   const powershell = launchers.getByRole('button', { name: 'PowerShell' });
   const wsl = launchers.getByRole('button', { name: 'WSL' });
+  const gitBash = launchers.getByRole('button', { name: 'Git Bash' });
   await expect(powershell).toHaveCSS('height', '30px');
   const first = (await powershell.boundingBox())!;
   const second = (await wsl.boundingBox())!;
+  const third = (await gitBash.boundingBox())!;
   expect(first.y).toBe(second.y);
+  expect(second.y).toBe(third.y);
   expect(first.x + first.width).toBeLessThan(second.x);
+  expect(second.x + second.width).toBeLessThan(third.x);
   await powershell.click();
   await wsl.click();
-  await expect.poll(async () => (await commands(page, 'local_start')).map(entry => entry.params.shell)).toEqual(['powershell', 'wsl']);
+  await gitBash.click();
+  await expect.poll(async () => (await commands(page, 'local_start')).map(entry => entry.params.shell)).toEqual(['powershell', 'wsl', 'gitBash']);
 
   const group = hosts.getByRole('button', { name: /^生产环境\s+2$/ });
   const gateway = hosts.getByRole('button', { name: /生产网关 ops/ });
@@ -971,6 +976,74 @@ test('host sidebar renders compact local launchers and themed session cards', as
   await shot(page, 'v025-host-sidebar-light');
   await gateway.press('Enter');
   await expect(page.getByText('SSH 已连接', { exact: true })).toBeVisible();
+});
+
+test('Git Bash starts from title-bar quick connect, the new menu and the command palette', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { value: 'Windows' }));
+  await fixture(page);
+  const newTab = page.locator('.newtab');
+  const activeTab = page.getByRole('tab', { name: 'Git Bash', exact: true, selected: true });
+
+  await newTab.getByRole('button', { name: '快捷连接' }).click();
+  await page.getByRole('dialog', { name: '快捷连接' }).getByRole('button', { name: /Git Bash/ }).click();
+  await expect(activeTab).toBeVisible();
+  await expect(page.getByText('本地 · Git Bash', { exact: true })).toBeVisible();
+  await expect.poll(async () => (await commands(page, 'local_start')).length).toBe(1);
+
+  await newTab.getByRole('button', { name: '新建菜单' }).click();
+  const menu = page.locator('.fly');
+  await expect(menu.getByRole('button', { name: 'PowerShell', exact: true })).toBeVisible();
+  await expect(menu.getByRole('button', { name: 'WSL', exact: true })).toBeVisible();
+  await menu.getByRole('button', { name: 'Git Bash', exact: true }).click();
+  await expect.poll(async () => (await commands(page, 'local_start')).length).toBe(2);
+
+  await page.keyboard.press('Control+Shift+P');
+  const palette = page.getByRole('dialog', { name: '命令面板' });
+  const query = palette.getByRole('textbox', { name: '输入命令或连接地址' });
+  await query.fill('Git CLI');
+  await expect(palette.getByRole('button', { name: /Git Bash/ })).toBeVisible();
+  await query.press('Enter');
+  await expect(activeTab).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Git Bash', exact: true })).toHaveCount(3);
+  await expect.poll(async () => (await commands(page, 'local_start')).map(entry => entry.params.shell)).toEqual(['gitBash', 'gitBash', 'gitBash']);
+});
+
+test('Git Bash default selection and local session survive reload', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { value: 'Windows' }));
+  await fixture(page);
+  await page.keyboard.press('Control+,');
+  const settings = page.getByRole('form', { name: '设置' });
+  await settings.getByRole('button', { name: '外观', exact: true }).click();
+  const select = settings.getByRole('combobox', { name: '默认本地 Shell' });
+  await expect(select).toHaveValue('powershell');
+  await select.selectOption({ label: 'Git Bash' });
+  await settings.getByRole('button', { name: '保存设置' }).click();
+  await expect(settings).toBeHidden();
+
+  await page.reload();
+  const newTab = page.locator('.newtab');
+  await newTab.getByRole('button', { name: '新建菜单' }).click();
+  await page.locator('.fly').getByRole('button', { name: '新建本地终端', exact: true }).click();
+  const tab = page.getByRole('tab', { name: 'Git Bash', exact: true, selected: true });
+  await expect(tab).toBeVisible();
+  await expect(page.getByText('本地 · Git Bash', { exact: true })).toBeVisible();
+  await expect.poll(async () => (await commands(page, 'local_start')).map(entry => entry.params.shell)).toEqual(['gitBash']);
+
+  await page.reload();
+  await expect(tab).toBeVisible();
+  await page.getByRole('button', { name: '重新连接全部' }).click();
+  await expect(page.getByText('本地 · Git Bash', { exact: true })).toBeVisible();
+  await expect.poll(async () => (await commands(page, 'local_start')).map(entry => entry.params.shell)).toEqual(['gitBash']);
+});
+
+test('Git Bash shows the native error when Git for Windows is missing', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { value: 'Windows' }));
+  await fixture(page, { gitBashUnavailable: true });
+  await page.locator('.newtab').getByRole('button', { name: '新建菜单' }).click();
+  await page.locator('.fly').getByRole('button', { name: 'Git Bash', exact: true }).click();
+  await expect(page.getByRole('tab', { name: 'Git Bash', exact: true })).toHaveAccessibleDescription('已断开');
+  await expect(pane(page, 1).getByRole('status')).toContainText('找不到 Git Bash（bash.exe）。请安装 Git for Windows');
+  await expect(page.getByText('本地 · Git Bash 已断开', { exact: true })).toBeVisible();
 });
 
 test('host sidebar collapses and expands named and ungrouped sessions across reloads', async ({ page }) => {

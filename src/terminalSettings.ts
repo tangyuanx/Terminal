@@ -1,10 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { bridge } from './bridge';
-import type { Settings } from './types';
+import type { LocalShell, Settings } from './types';
 
 export const minFontSize = 10;
 export const maxFontSize = 24;
 export const defaultFontSize = 13;
+export const localShellOptions = [
+  { value: 'powershell', label: 'PowerShell' },
+  { value: 'wsl', label: 'WSL' },
+  { value: 'gitBash', label: 'Git Bash', alias: 'Git CLI' },
+] as const satisfies readonly { value: LocalShell; label: string; alias?: string }[];
 const pendingFontKey = 'terminal.pendingFontSize';
 const clampFontSize = (size: number) => Math.max(minFontSize, Math.min(maxFontSize, size));
 

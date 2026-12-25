@@ -2,7 +2,7 @@ use crate::{
     ansi::{self, Highlighter, Utf8Chunks},
     delivery_input::Input,
     logging,
-    model::{AuthKind, Connection, Settings},
+    model::{AuthKind, Connection, LocalShell, Settings},
     store::{SavedPassword, Store},
 };
 use russh::{
@@ -108,7 +108,7 @@ type FileChannel = tokio::sync::OnceCell<Arc<client::Handle<HostVerifier>>>;
 
 enum SessionKind {
     Ssh(Connection, Credential, bool),
-    Local(crate::local::Shell),
+    Local(LocalShell),
 }
 
 pub(crate) struct Credential {
@@ -260,7 +260,7 @@ impl Sessions {
     pub fn start_local(
         self: &Arc<Self>,
         id: String,
-        shell: crate::local::Shell,
+        shell: LocalShell,
         size: Size,
         store: Arc<Store>,
         sink: Sink,

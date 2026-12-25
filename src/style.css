@@ -409,7 +409,7 @@
   .fly {
     position: absolute; z-index: 50; min-width: 242px; padding: 4px; border-radius: 8px;
     background: var(--flyout); box-shadow: var(--shadow-fly); backdrop-filter: blur(30px) saturate(1.4);
-    animation: pop .14s var(--ease); font-size: 12.5px;
+    animation: pop .14s var(--ease); font-size: 12.5px; overflow-y: auto;
   }
   .mi {
     display: flex; align-items: center; gap: 10px; width: 100%; height: 32px; padding: 0 10px;
@@ -592,6 +592,8 @@ h1, h2, h3, p { margin: 0; }
 .local-pill { display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raise); color: var(--tx-2); font-size: 12px; font-weight: 500; }
 .local-pill:hover { border-color: var(--line-2); background: var(--chrome-hi); color: var(--tx); }
 .local-pill svg { color: var(--tx-3); }
+.local-strip:has(> :nth-child(3)) { grid-template-columns: repeat(3, auto); }
+.local-strip:has(> :nth-child(3)) .local-pill { gap: 5px; padding-inline: 6px; white-space: nowrap; }
 .group-toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px; padding: 2px 4px 0; color: var(--tx-2); font-size: 11px; }
 .group-toolbar > span { color: var(--tx-3); font-weight: 500; }
 .group-toolbar > div { display: flex; align-items: center; gap: 4px; }

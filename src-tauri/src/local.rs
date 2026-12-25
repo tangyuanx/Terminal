@@ -2,12 +2,11 @@ use crate::{
     ansi::{Highlighter, Utf8Chunks},
     delivery_input::Input,
     logging,
-    model::{AuthKind, Connection, Settings},
+    model::{AuthKind, Connection, LocalShell, Settings},
     ssh::{Event, Sink, Size, current_rules, emit_bytes},
     store::Store,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use serde::Deserialize;
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -18,13 +17,6 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Shell {
-    Powershell,
-    Wsl,
-}
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -37,26 +29,117 @@ fn pty_size(size: Size) -> PtySize {
     }
 }
 
-fn shell_command(shell: Shell) -> Result<CommandBuilder> {
+#[cfg(windows)]
+fn git_bash_in(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    ["bin/bash.exe", "usr/bin/bash.exe"]
+        .into_iter()
+        .map(|relative| root.join(relative))
+        .find(|bash| bash.is_file())
+        .map(|bash| (root.to_path_buf(), bash))
+}
+
+#[cfg(windows)]
+fn find_git_bash() -> Option<(PathBuf, PathBuf)> {
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            if !directory.is_absolute() || !directory.join("git.exe").is_file() {
+                continue;
+            }
+            // Git for Windows exposes git.exe from cmd, bin, or an MSYS2 subsystem's bin.
+            let component = |path: &Path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+            };
+            let parent = directory.parent().unwrap_or(&directory);
+            let root = match component(&directory).as_str() {
+                "bin"
+                    if matches!(
+                        component(parent).as_str(),
+                        "usr" | "mingw32" | "mingw64" | "clangarm64"
+                    ) =>
+                {
+                    parent.parent().unwrap_or(parent)
+                }
+                "cmd" | "bin" => parent,
+                _ => &directory,
+            };
+            if let Some(found) = git_bash_in(root) {
+                return Some(found);
+            }
+        }
+    }
+
+    [
+        ("ProgramFiles", "Git"),
+        ("ProgramFiles(x86)", "Git"),
+        ("LocalAppData", "Programs/Git"),
+    ]
+    .into_iter()
+    .filter_map(|(variable, relative)| {
+        std::env::var_os(variable).map(|base| PathBuf::from(base).join(relative))
+    })
+    .chain(std::iter::once(PathBuf::from(r"D:\tools\Git")))
+    .find_map(|root| git_bash_in(&root))
+}
+
+#[cfg(windows)]
+fn git_bash_command(isolated: bool) -> Result<CommandBuilder> {
+    let (root, bash) = find_git_bash().ok_or(
+        "找不到 Git Bash（bash.exe）。请安装 Git for Windows，或将其 git.exe 所在目录加入 PATH 后重新启动 Terminal。",
+    )?;
+    let mut command = CommandBuilder::new(bash);
+    if isolated {
+        command.args(["--noprofile", "--norc"]);
+    }
+    command.args(["--login", "-i"]);
+    command.env("CHERE_INVOKING", "1");
+    for (directory, subsystem) in [
+        ("clangarm64", "CLANGARM64"),
+        ("mingw64", "MINGW64"),
+        ("mingw32", "MINGW32"),
+    ] {
+        if root.join(directory).is_dir() {
+            command.env("MSYSTEM", subsystem);
+            break;
+        }
+    }
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    if let Ok(path) = std::env::join_paths(
+        std::iter::once(root.join("cmd")).chain(std::env::split_paths(&inherited_path)),
+    ) {
+        command.env("PATH", path);
+    }
+    Ok(command)
+}
+
+fn shell_command(shell: LocalShell, isolated: bool) -> Result<CommandBuilder> {
     #[cfg(windows)]
     {
+        let executable = match shell {
+            LocalShell::Powershell => "WindowsPowerShell/v1.0/powershell.exe",
+            LocalShell::Wsl => "wsl.exe",
+            LocalShell::GitBash => return git_bash_command(isolated),
+        };
         let system =
             PathBuf::from(std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?)
                 .join("System32");
-        let mut command = match shell {
-            Shell::Powershell => {
-                CommandBuilder::new(system.join("WindowsPowerShell/v1.0/powershell.exe"))
-            }
-            Shell::Wsl => CommandBuilder::new(system.join("wsl.exe")),
-        };
-        if matches!(shell, Shell::Powershell) {
+        let mut command = CommandBuilder::new(system.join(executable));
+        if matches!(shell, LocalShell::Powershell) {
             command.arg("-NoLogo");
+            if isolated {
+                command.arg("-NoProfile");
+            }
         }
         Ok(command)
     }
     #[cfg(not(windows))]
     {
-        let _ = shell;
+        let _ = isolated;
+        if matches!(shell, LocalShell::GitBash) {
+            return Err("Git Bash 仅在 Windows 上可用".into());
+        }
         let path = std::env::var_os("SHELL")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute() && path.is_file())
@@ -69,7 +152,7 @@ fn shell_command(shell: Shell) -> Result<CommandBuilder> {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn interact(
-    shell: Shell,
+    shell: LocalShell,
     isolated: Option<&Path>,
     input: mpsc::Receiver<Input>,
     size: watch::Receiver<Size>,
@@ -82,8 +165,9 @@ pub async fn interact(
 ) -> Result<String> {
     let config = settings.borrow().clone();
     let name = match shell {
-        Shell::Powershell => "PowerShell",
-        Shell::Wsl => "WSL",
+        LocalShell::Powershell => "PowerShell",
+        LocalShell::Wsl => "WSL",
+        LocalShell::GitBash => "Git Bash",
     };
     let source = Connection {
         name: if cfg!(windows) { name } else { "Shell" }.into(),
@@ -98,16 +182,14 @@ pub async fn interact(
         .logs
         .enabled
         .then(|| logging::spawn(store.log_dir(&config), &source, config.logs, archive));
-    let mut command = shell_command(shell)?;
+    let mut command = shell_command(shell, isolated.is_some())?;
     if let Some(root) = isolated {
-        if matches!(shell, Shell::Wsl) {
+        if matches!(shell, LocalShell::Wsl) {
             return Err("隔离工作区不使用现有 WSL 发行版".into());
         }
         command.cwd(root);
         command.env("USERPROFILE", root);
         command.env("HOME", root);
-        #[cfg(windows)]
-        command.arg("-NoProfile");
     }
     run(
         command, input, size, highlight, settings, log, sink, cancelled,
@@ -390,7 +472,7 @@ mod windows_tests {
 
     #[tokio::test]
     async fn native_conpty_powershell_input_output_and_resize() {
-        let mut command = shell_command(Shell::Powershell).unwrap();
+        let mut command = shell_command(LocalShell::Powershell, false).unwrap();
         command.args([
             "-NoProfile",
             "-Command",
@@ -408,7 +490,7 @@ mod windows_tests {
     async fn native_conpty_delivery_line_reaches_powershell_and_reports_bytes() {
         use crate::delivery_input::{Line, Outcome, Progress, now_ms};
 
-        let mut command = shell_command(Shell::Powershell).unwrap();
+        let mut command = shell_command(LocalShell::Powershell, false).unwrap();
         command.args([
             "-NoProfile",
             "-Command",
@@ -436,7 +518,7 @@ mod windows_tests {
     #[tokio::test]
     #[ignore = "requires a preinstalled WSL distribution"]
     async fn native_conpty_wsl_input_output() {
-        let mut command = shell_command(Shell::Wsl).unwrap();
+        let mut command = shell_command(LocalShell::Wsl, false).unwrap();
         command.args([
             "--exec",
             "/bin/sh",

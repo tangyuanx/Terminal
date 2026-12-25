@@ -126,6 +126,15 @@ pub struct Settings {
     pub highlight: bool,
     pub rules: Vec<Rule>,
     pub font_size: u8,
+    pub default_local_shell: LocalShell,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalShell {
+    Powershell,
+    Wsl,
+    GitBash,
 }
 
 impl Default for Settings {
@@ -152,6 +161,7 @@ impl Default for Settings {
                 })
                 .collect(),
             font_size: 13,
+            default_local_shell: LocalShell::Powershell,
         }
     }
 }

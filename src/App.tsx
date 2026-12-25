@@ -6,11 +6,11 @@ import { Icon, IconButton } from './icons';
 import { fuzzy, makeTab, paneCount, newId } from './panes';
 import { Pane } from './panes';
 import type { Layout, Tab } from './panes';
-import type { Bootstrap, GroupEdit, Profile, ProfileCatalog, Target } from './types';
+import type { Bootstrap, GroupEdit, LocalShell, Profile, ProfileCatalog, Target } from './types';
 import { FileDrawer, saveDownload } from './FileDrawer';
 import { Updates } from './Updates';
 import { DeliveryAuthorization, revokeToolsDelivery } from './DeliveryAuthorization';
-import { useTerminalSettings } from './terminalSettings';
+import { localShellOptions, useTerminalSettings } from './terminalSettings';
 
 const TerminalPane = lazy(() => import('./TerminalPane').then(module => ({ default: module.TerminalPane })));
 
@@ -27,7 +27,9 @@ const layouts: { id: Layout; icon: string; label: string }[] = [
 function PaneFooter({ pane }: { pane: Pane }) {
   const state = useSyncExternalStore(pane.subscribe, pane.snapshot);
   return <span className="footer-connection"><span className={`connection-dot ${state.status}`}/>{
-    state.status === 'connected' ? state.target?.local ? `本地 · ${state.target.connection.name}` : 'SSH 已连接' : state.status === 'connecting' ? '正在连接' : state.status === 'empty' ? '本地工作区' : 'SSH 已断开'
+    state.status === 'empty' ? '本地工作区' : state.status === 'connecting' ? '正在连接'
+      : state.target?.local ? `本地 · ${state.target.connection.name}${state.status === 'connected' ? '' : ' 已断开'}`
+      : state.status === 'connected' ? 'SSH 已连接' : 'SSH 已断开'
   }</span>;
 }
 
@@ -202,7 +204,7 @@ type Theme = 'system' | 'dark' | 'light';
 type Drawer = 'hosts' | 'files';
 type DragItem = { kind: 'host'; profile: Profile } | { kind: 'pane'; pane: Pane } | { kind: 'tab'; tab: Tab };
 type Zone = 'left' | 'right' | 'top' | 'bottom' | 'center';
-type PersistedTarget = { profile: string } | { local: NonNullable<Target['local']> } | { connection: Target['connection'] };
+type PersistedTarget = { profile: string } | { local: LocalShell } | { connection: Target['connection'] };
 type SavedLayout = { id: string; title: string; layout: Layout; horizontal: number; vertical: number; targets: (PersistedTarget | null)[] };
 type RestoredTab = SavedLayout & { active: number };
 type LegacyWorkspace = Omit<SavedLayout, 'targets'> & { profiles: (string | null)[] };
@@ -216,8 +218,9 @@ function preference<T>(name: string, fallback: T): T {
   } catch { return fallback; }
 }
 
-function localTarget(shell: NonNullable<Target['local']>): Target {
-  const name = navigator.userAgent.includes('Windows') ? shell === 'wsl' ? 'WSL' : 'PowerShell' : '本机 Shell';
+function localTarget(shell: LocalShell): Target {
+  const option = localShellOptions.find(item => item.value === shell);
+  const name = navigator.userAgent.includes('Windows') ? option?.label ?? '本机 Shell' : '本机 Shell';
   return { local: shell, connection: { name, host: '', port: 22, username: '', auth: 'password', keyPath: '' } };
 }
 
@@ -652,12 +655,17 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
   }));
   const workspaceCommands: Command[] = saved.map(item => ({ icon: 'four', title: item.title, run: () => openWorkspace(item) }));
   const isWindows = navigator.userAgent.includes('Windows');
-  const localCommands: Command[] = (isWindows ? ['powershell', 'wsl'] as const : ['powershell'] as const).map(shell => {
-    const target = localTarget(shell);
-    return { icon: 'terminal', title: target.connection.name, run: () => newTab(target) };
+  const localCommands: Command[] = (isWindows ? localShellOptions : localShellOptions.slice(0, 1)).map(option => {
+    const target = localTarget(option.value);
+    return { icon: 'terminal', title: target.connection.name, detail: 'alias' in option ? option.alias : undefined, run: () => newTab(target) };
   });
+  const defaultLocalTarget = localTarget(isWindows ? settings.defaultLocalShell : 'powershell');
+  const newLocalCommands: Command[] = isWindows ? [
+    { icon: 'terminal', title: '新建本地终端', run: () => newTab(defaultLocalTarget) },
+    ...localCommands,
+  ] : localCommands;
   const commandList: Command[] = [
-    ...localCommands, ...hostCommands, ...workspaceCommands,
+    ...newLocalCommands, ...hostCommands, ...workspaceCommands,
     { icon: 'bolt', title: '临时直连', run: () => direct() },
     ...snippets.map(item => ({ icon: 'terminal', title: item.name, detail: item.text, run: () => activePane.write(item.text) })),
     ...layouts.map(layout => ({ icon: layout.icon, title: layout.label, run: () => setLayout(layout.id) })),
@@ -762,11 +770,11 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
     { icon: 'folder', title: '新建分组', run: () => startGroup() },
     { icon: 'plus', title: '新建主机', run: () => setModal({ type: 'save' }) },
   ] : [
-    ...hostCommands.slice(0, 6), ...workspaceCommands,
+    ...(isWindows ? newLocalCommands : []), ...hostCommands.slice(0, 6), ...workspaceCommands,
     { icon: 'terminal', title: '命令面板', run: () => setPalette('all') }, ...settingsSections,
   ];
   const menuWidth = menu?.sidebar ? 242 : 296;
-  const menuHeight = menu?.sidebar ? 80 : 250;
+  const menuHeight = Math.min(menuCommands.length * 32 + 8, window.innerHeight - 46);
   const layoutName = { 1: 'single', 2: 'split-v', 3: 'split-h', 4: 'quad', 5: 'tri' }[tab.layout];
 
   return <div className={`workspace win ${statusVisible ? '' : 'status-hidden'}`} data-theme={resolvedTheme}
@@ -1010,7 +1018,7 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
       </div></div>
     </div>}
     {menu && <div className="fly" role={menu.sidebar ? 'menu' : undefined} aria-label={menu.sidebar ? '主机侧栏背景' : undefined}
-      style={{ left: Math.max(8, Math.min(menu.x, window.innerWidth - menuWidth - 8)), top: Math.min(menu.y, window.innerHeight - menuHeight), width: menuWidth }}
+      style={{ left: Math.max(8, Math.min(menu.x, window.innerWidth - menuWidth - 8)), top: Math.min(menu.y, window.innerHeight - menuHeight - 8), width: menuWidth, maxHeight: menuHeight }}
       onContextMenu={menu.sidebar ? event => event.preventDefault() : undefined}
       onKeyDown={menu.sidebar ? event => {
         if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
@@ -1020,11 +1028,11 @@ export function Workspace({ initial }: { initial: Bootstrap }) {
       {menuCommands.map((item, i) => <button className="mi" key={item.title} role={menu.sidebar ? 'menuitem' : undefined}
         autoFocus={menu.sidebar && i === 0} onClick={() => { setMenu(null); item.run(); }}>
         <span className="ico"><Icon name={item.icon}/></span><span className="lbl">{item.title}</span>
-        {!menu.tab && item.icon === 'server' && <kbd>Ctrl+Shift+{i + 1}</kbd>}
+        {!menu.tab && item.icon === 'server' && <kbd>Ctrl+Shift+{hostCommands.indexOf(item) + 1}</kbd>}
       </button>)}
     </div>}
     {palette && <Palette key={palette} mode={palette} left={Math.min(addButton.current?.offsetLeft ?? 8, window.innerWidth - 340)}
-      commands={palette === 'connect' ? commandList.filter(item => item.icon === 'server' || item.icon === 'bolt' || localCommands.includes(item)) : commandList}
+      commands={palette === 'connect' ? commandList.filter(item => item.icon === 'server' || item.icon === 'bolt' || newLocalCommands.includes(item)) : commandList}
       close={() => setPalette(null)} direct={newTab}/>}
     {modal?.type === 'settings' && <SettingsForm settings={settings} bridge={bridge} close={() => setModal(null)} saveSettings={saveSettings}
       initialSection={modal.section} dim={dim} changeDim={setDim} restoreEnabled={restoreEnabled} changeRestore={setRestoreEnabled} showUpdate={showUpdate} theme={theme} changeTheme={setTheme} statusVisible={statusVisible} changeStatus={setStatusVisible}

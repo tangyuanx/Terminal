@@ -15,6 +15,7 @@ const initial: Bootstrap = {
   profiles, groups: [], persistentSecrets: true, directoryPickerAvailable: true, update,
   settings: {
     fontSize: 13,
+    defaultLocalShell: 'powershell',
     logs: { enabled: true, stripAnsi: true, timestamps: false, rotateMb: 50, directory: '' },
     highlight: true,
     rules: [
@@ -29,7 +30,7 @@ const initial: Bootstrap = {
 export async function fixture(page: Page, options: {
   hostKey?: boolean; updateFailures?: boolean; unavailable?: boolean; shellOutput?: string; holdSettingsSave?: boolean;
   stalePassword?: string; releaseNotes?: string; holdClipboard?: boolean; profiles?: Profile[];
-  failTopmost?: boolean; delivery?: boolean;
+  failTopmost?: boolean; delivery?: boolean; gitBashUnavailable?: boolean;
 } = {}) {
   await page.addInitScript(({ initial, options }) => {
     if (!localStorage.getItem('terminal.theme')) localStorage.setItem('terminal.theme', JSON.stringify('dark'));
@@ -221,6 +222,10 @@ export async function fixture(page: Page, options: {
             return fixture.alwaysOnTop;
           case 'local_start':
             conversations.set(params.id, { event: params.events.id, index: 0, host: 'local', name: 'Shell', user: 'fixture' });
+            if (params.shell === 'gitBash' && options.gitBashUnavailable) {
+              emit(params.id, { type: 'closed', error: true, message: '找不到 Git Bash（bash.exe）。请安装 Git for Windows，或将其 git.exe 所在目录加入 PATH 后重新启动 Terminal。' });
+              return;
+            }
             shell(params.id);
             return;
           case 'archive_preview':

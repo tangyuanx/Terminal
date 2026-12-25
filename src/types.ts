@@ -19,7 +19,8 @@ export interface ProfileCatalog {
 }
 export type GroupEdit = { action: 'create' | 'delete'; name: string } | { action: 'rename'; from: string; name: string };
 export type SecretEdit = { action: 'keep' | 'clear' } | { action: 'replace'; value: string };
-export type Target = { connection: Connection; savedId?: string; secret?: string; skipStored?: boolean; local?: 'powershell' | 'wsl' };
+export type LocalShell = 'powershell' | 'wsl' | 'gitBash';
+export type Target = { connection: Connection; savedId?: string; secret?: string; skipStored?: boolean; local?: LocalShell };
 
 export type Rule = { name?: string; enabled: boolean; pattern: string; regex: boolean; caseSensitive?: boolean; color: string; scope: 'word' | 'line' };
 export type Settings = {
@@ -27,6 +28,7 @@ export type Settings = {
   highlight: boolean;
   rules: Rule[];
   fontSize: number;
+  defaultLocalShell: LocalShell;
 };
 export interface Size { cols: number; rows: number }
 export type HostKey = { type: 'hostKey'; host: string; algorithm: string; fingerprint: string };
